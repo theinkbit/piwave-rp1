@@ -179,6 +179,8 @@ class Station:
             tx += ["--gain", str(s["volume"] - 6)]
         if s["stereo"]:
             tx.append("--stereo")
+        if self.uses_dma(s):
+            tx.append("--dma")
         if s["scroll"] != "off":
             tx += ["--ps-scroll", s["scroll"]]
         if s["clock"] and self.clock_is_set():
@@ -186,6 +188,10 @@ class Station:
         ffmpeg = ["ffmpeg", "-v", "error", "-nostdin", "-rw_timeout", "15000000", "-i", s["stream"],
                   "-vn", "-af", ",".join(chain), "-ac", "2", "-f", "wav", "-"]
         return ffmpeg, tx
+
+    @staticmethod
+    def uses_dma(s):
+        return os.path.exists("/dev/rp1fm") and abs(s["freq"] - 100) >= 0.1
 
     def clock_is_set(self):
         for _ in range(10):
@@ -283,7 +289,7 @@ class Station:
 
     def status(self):
         return {"state": self.state, "problem": self.problem, "seconds": int(time.time() - self.since),
-                "showing": self.showing, "song": self.song, "system": self.monitor.status(),
+                "showing": self.showing, "song": self.song, "system": self.monitor.status(), "dma": self.uses_dma(self.settings),
                 "settings": {k: self.settings[k] for k in EDITABLE}}
 
 

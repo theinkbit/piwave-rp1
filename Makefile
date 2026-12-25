@@ -1,7 +1,7 @@
 CC      ?= cc
-CFLAGS  ?= -O2 -Wall -Wextra -ffp-contract=off
+CFLAGS  ?= -O2 -Wall -Wextra -ffp-contract=off -fopenmp-simd
 
-tx/rp1tx: tx/rp1tx.c
+tx/rp1tx: tx/rp1tx.c kernel/rp1fm.h
 	$(CC) $(CFLAGS) -o $@ $< -lm -pthread
 
 CHECKS = exact preemph stereo rds extras scroll live

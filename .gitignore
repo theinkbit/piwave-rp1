@@ -1,3 +1,10 @@
 tx/rp1tx
 __pycache__/
 station/settings.json*
+kernel/*
+!kernel/rp1fm.c
+!kernel/*.h
+!kernel/*.dts
+!kernel/Makefile
+!kernel/dkms.conf
+!kernel/install.sh

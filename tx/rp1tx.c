@@ -13,10 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../kernel/rp1fm.h"
 
 #define RP1_REGISTERS       "/sys/bus/pci/drivers/rp1/*/resource1"
 #define CLOCKS_OFFSET       0x18000
@@ -43,6 +46,9 @@
 #define PILOT_LEVEL         0.1
 #define MPX_LOWPASS_HZ      16500.0
 #define MPX_RATE            456000
+#define DMA_RATE            500000
+#define DMA_BLOCK           4096
+#define PILOT_STEPS_MAX     4096
 
 #define RING_BITS           18
 #define RING_SIZE           ((size_t)1 << RING_BITS)
@@ -58,7 +64,7 @@ struct opts {
     int rate, order, core, linear, no_carrier, stereo;
     const char *dump;
     const char *ps, *rt, *rt_file;
-    int rds, live, ps_scroll, ps_hold, pty, ct;
+    int rds, dma, live, ps_scroll, ps_hold, pty, ct;
     long long dump_time;
     unsigned pi;
     double rds_khz;
@@ -689,7 +695,8 @@ struct gen {
     double rds_dev;
     struct rds rds;
     int order, linear, stereo;
-    uint32_t pilot_acc, rate_hz;
+    uint32_t rate_hz, pilot_step, pilot_steps;
+    struct { double pilot, stereo, rds; } wave[PILOT_STEPS_MAX];
     uint64_t k, n_out;
     int live, starved;
     double pos, trim, buffer;
@@ -699,6 +706,25 @@ struct gen {
     int64_t c2, c3a, c3b;
     uint64_t clipped;
 };
+
+static void wave_init(struct gen *g)
+{
+    uint32_t a = g->rate_hz, b = PILOT_HZ;
+    while (b) {
+        uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    g->pilot_steps = g->rate_hz / a;
+    if (g->pilot_steps > PILOT_STEPS_MAX)
+        die("--rate %u has no short common cycle with the 19 kHz pilot", g->rate_hz);
+    for (uint32_t i = 0; i < g->pilot_steps; i++) {
+        double th = 2 * M_PI * (uint32_t)((uint64_t)i * PILOT_HZ % g->rate_hz) / g->rate_hz;
+        g->wave[i].pilot = sin(th);
+        g->wave[i].stereo = sin(2 * th);
+        g->wave[i].rds = sin(3 * th);
+    }
+}
 
 static inline float frame_at(const struct input *in, int64_t j, int c)
 {
@@ -751,17 +777,31 @@ static inline int gen_next(struct gen *g, uint32_t *word)
         float t = (float)(ph - r);
         const float *c0 = g_sinc[r], *c1 = g_sinc[r + 1];
         int64_t first = j - (SINC_HALF - 1);
-        float acc[2] = { 0, 0 };
-        for (int m = 0; m < SINC_TAPS; m++) {
-            int64_t q = first + m;
-            if (q < 0 || q >= end)
-                continue;
-            float w = c0[m] + t * (c1[m] - c0[m]);
-            for (int c = 0; c < in->nch; c++)
-                acc[c] += frame_at(in, q, c) * w;
+        float frames[SINC_TAPS * 2], left = 0, right = 0;
+        const float *f = frames;
+        size_t at = (size_t)first & RING_MASK;
+        if (first >= 0 && first + SINC_TAPS <= end && at + SINC_TAPS <= RING_SIZE) {
+            f = &in->ring[at * in->nch];
+        } else {
+            for (int m = 0; m < SINC_TAPS; m++)
+                for (int c = 0; c < in->nch; c++)
+                    frames[m * in->nch + c] =
+                        first + m < 0 || first + m >= end ? 0 : frame_at(in, first + m, c);
         }
-        aud[0] = acc[0];
-        aud[1] = acc[1];
+        if (in->nch == 2) {
+            #pragma omp simd reduction(+:left, right)
+            for (int m = 0; m < SINC_TAPS; m++) {
+                float w = c0[m] + t * (c1[m] - c0[m]);
+                left += f[2 * m] * w;
+                right += f[2 * m + 1] * w;
+            }
+        } else {
+            #pragma omp simd reduction(+:left)
+            for (int m = 0; m < SINC_TAPS; m++)
+                left += f[m] * (c0[m] + t * (c1[m] - c0[m]));
+        }
+        aud[0] = left;
+        aud[1] = right;
     }
     if (g->live && !g->starved) {
         double err = ((double)(end - j) - g->buffer) / g->buffer;
@@ -776,16 +816,15 @@ static inline int gen_next(struct gen *g, uint32_t *word)
 
     double limit = g->dev * g->audio_level, sub = 0, x = aud[0];
     if (g->stereo || g->rds.on) {
-        g->pilot_acc += PILOT_HZ;
-        if (g->pilot_acc >= g->rate_hz)
-            g->pilot_acc -= g->rate_hz;
-        double th = 2 * M_PI * g->pilot_acc / g->rate_hz;
+        if (++g->pilot_step == g->pilot_steps)
+            g->pilot_step = 0;
+        const double pilot = g->wave[g->pilot_step].pilot;
         if (g->stereo) {
-            x = 0.5 * (aud[0] + aud[1]) + 0.5 * (aud[0] - aud[1]) * sin(2 * th);
-            sub = PILOT_LEVEL * g->dev * sin(th);
+            x = 0.5 * (aud[0] + aud[1]) + 0.5 * (aud[0] - aud[1]) * g->wave[g->pilot_step].stereo;
+            sub = PILOT_LEVEL * g->dev * pilot;
         }
         if (g->rds.on)
-            sub += g->rds_dev * rds_next(&g->rds, g->rate_hz) * sin(3 * th);
+            sub += g->rds_dev * rds_next(&g->rds, g->rate_hz) * g->wave[g->pilot_step].rds;
     }
     double d = g->dev_scale * g->audio_level * x;
     if (d > limit) {
@@ -947,6 +986,61 @@ static void transmit(struct gen *g, const struct opts *o)
                (unsigned long long)g->gaps, underruns / (double)rate);
 }
 
+static void transmit_dma(struct gen *g, const struct opts *o)
+{
+    static uint32_t block[DMA_BLOCK];
+    double scaled = PLL_SYS_HZ * 65536.0;
+    uint32_t idle = (uint32_t)llrint(scaled / g->base), underruns = 0;
+    struct rp1fm_config cfg = {
+        .cycles = RP1FM_CLOCK_HZ / g->rate_hz,
+        .div_int = idle >> 16,
+        .idle_frac = idle << 16,
+        .carrier = !o->no_carrier,
+    };
+    uint64_t sent = 0, silent = 0;
+
+    int fd = open("/dev/rp1fm", O_WRONLY);
+    if (fd < 0)
+        die("can't open /dev/rp1fm: %s. Is the rp1fm module loaded?", strerror(errno));
+    if (ioctl(fd, RP1FM_CONFIGURE, &cfg))
+        die("rp1fm refused the settings: %s", strerror(errno));
+
+    int state = GEN_OK;
+    while (!g_stop && state != GEN_DONE) {
+        size_t n = 0;
+        while (!g_stop && n < DMA_BLOCK && (state = gen_next(g, &block[n])) != GEN_DONE) {
+            if (state == GEN_UNDERRUN) {
+                if (!g->live) {
+                    usleep(1000);
+                    continue;
+                }
+                silent++;
+            }
+            block[n++] <<= 16;
+        }
+        while (n < DMA_BLOCK)
+            block[n++] = cfg.idle_frac;
+        for (size_t done = 0; done < sizeof block && !g_stop;) {
+            ssize_t w = write(fd, (char *)block + done, sizeof block - done);
+            if (w < 0 && errno != EINTR)
+                die("write to /dev/rp1fm failed: %s", strerror(errno));
+            done += w > 0 ? (size_t)w : 0;
+        }
+        sent += DMA_BLOCK;
+    }
+    ioctl(fd, RP1FM_UNDERRUNS, &underruns);
+    if (!g_stop)
+        usleep(200000);
+    close(fd);
+
+    if (g_stop)
+        printf("Interrupted.\n");
+    printf("Done. %.1f s sent by DMA, %u late blocks\n", sent / g->rate, underruns);
+    if (silent)
+        printf("[warn] input ran dry %llu times, %.2f s of silence in total\n",
+               (unsigned long long)g->gaps, silent / g->rate);
+}
+
 static void dump_words(struct gen *g, const char *path)
 {
     FILE *f = fopen(path, "wb");
@@ -1000,7 +1094,8 @@ static void usage(int code)
 "  --gain DB         extra gain; peaks past full deviation are clipped. A file is\n"
 "                    first normalised to its peak, a stream is taken as it comes\n"
 "  --resample MODE   sinc (default) or linear (matches the Python reference)\n"
-"  --core N          CPU core to spin on, default 3\n"
+"  --dma             let the rp1fm kernel module time the updates, see kernel/\n"
+"  --core N          CPU core to spin on without --dma, default 3\n"
 "  --no-carrier      run the full timing loop but leave the clock output off\n"
 "\nfor testing, without hardware or root:\n"
 "  --dump FILE       write the divider words to FILE\n"
@@ -1016,7 +1111,7 @@ static void parse_opts(struct opts *o, int argc, char **argv)
         { "order", 1, 0, 'o' }, { "preemph", 1, 0, 'p' }, { "gain", 1, 0, 'g' },
         { "resample", 1, 0, 's' }, { "core", 1, 0, 'c' }, { "no-carrier", 0, 0, 'n' },
         { "dump", 1, 0, 'D' }, { "stereo", 0, 0, 'S' }, { "ps", 1, 0, 'P' },
-        { "rt", 1, 0, 'T' }, { "rt-file", 1, 0, 'F' }, { "live", 0, 0, 'L' },
+        { "rt", 1, 0, 'T' }, { "rt-file", 1, 0, 'F' }, { "live", 0, 0, 'L' }, { "dma", 0, 0, 'M' },
         { "ps-scroll", 1, 0, 'W' }, { "ps-hold", 1, 0, 'H' },
         { "pty", 1, 0, 'Y' }, { "ct", 0, 0, 'C' }, { "dump-time", 1, 0, 'E' },
         { "pi", 1, 0, 'I' }, { "rds-dev", 1, 0, 'R' }, { "help", 0, 0, 'h' }, { 0 } };
@@ -1041,6 +1136,7 @@ static void parse_opts(struct opts *o, int argc, char **argv)
         case 'T': o->rt = optarg; break;
         case 'F': o->rt_file = optarg; break;
         case 'L': o->live = 1; break;
+        case 'M': o->dma = 1; break;
         case 'W':
             if (!strcmp(optarg, "smooth")) o->ps_scroll = SCROLL_SMOOTH;
             else if (!strcmp(optarg, "words")) o->ps_scroll = SCROLL_WORDS;
@@ -1062,7 +1158,7 @@ static void parse_opts(struct opts *o, int argc, char **argv)
     o->rds = o->ps || o->rt || o->rt_file;
     int mpx = o->stereo || o->rds;
     if (!o->rate)
-        o->rate = mpx ? MPX_RATE : 88200;
+        o->rate = o->dma ? DMA_RATE : mpx ? MPX_RATE : 88200;
     if (o->order < 0)
         o->order = o->rate >= 88200 ? 3 : 1;
     if (mpx && o->rate < 152000)
@@ -1076,6 +1172,13 @@ static void parse_opts(struct opts *o, int argc, char **argv)
         (o->freq_mhz * 1e3 + o->dev_khz) * 1e3 > FREQ_MAX_HZ ||
         o->core < 0 || o->core >= CPU_SETSIZE)
         die("option out of range (freq is %g-%g MHz, order 0-3)", FREQ_MIN_HZ / 1e6, FREQ_MAX_HZ / 1e6);
+    if (o->dma) {
+        double scaled = PLL_SYS_HZ * 65536.0, base = o->freq_mhz * 1e6, dev = o->dev_khz * 1e3;
+        if (RP1FM_CLOCK_HZ % o->rate || RP1FM_CLOCK_HZ / o->rate > 511)
+            die("--dma needs a --rate that divides 50 MHz, such as 500000 or 400000");
+        if ((int)(scaled / (base - dev) + 8) >> 16 != (int)(scaled / (base + dev) - 8) >> 16)
+            die("--dma can't transmit this close to %g MHz", o->freq_mhz);
+    }
     if (!o->dump && geteuid() != 0)
         die("Run with sudo.");
 }
@@ -1103,6 +1206,8 @@ int main(int argc, char **argv)
                      .rds_dev = o.rds_khz * 1e3 };
     if (o.rds)
         rds_init(&g.rds, &o);
+    if (o.stereo || o.rds)
+        wave_init(&g);
     double scale = 0.95;
     if (in.data_start >= 0) {
         double peak;
@@ -1135,7 +1240,7 @@ int main(int argc, char **argv)
     if (!o.linear)
         sinc_init(o.stereo || o.rds ? fmin(1.0, MPX_LOWPASS_HZ / (in.rate / 2.0)) : 1.0);
 
-    if (!o.dump)
+    if (!o.dump && !o.dma)
         clk_open();
     pthread_t th;
     if (pthread_create(&th, NULL, reader_thread, &in))
@@ -1152,6 +1257,8 @@ int main(int argc, char **argv)
 
     if (o.dump) {
         dump_words(&g, o.dump);
+    } else if (o.dma) {
+        transmit_dma(&g, &o);
     } else {
         go_realtime(o.core);
         if (o.no_carrier)

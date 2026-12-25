@@ -161,6 +161,9 @@ def check_stereo():
 
 
 def rds_decode(hz, rate, names=None, repeats=1, groups=None):
+    if rate % 2375:
+        at = np.arange(int(len(hz) * 456000 / rate)) * rate / 456000
+        hz, rate = np.interp(at, np.arange(len(hz)), hz), 456000
     n = np.arange(len(hz)) / rate
     whole = len(hz) // rate * rate
     pilot = np.mean((hz * np.exp(-2j * np.pi * 19000 * n))[:whole])
@@ -213,25 +216,29 @@ def rds_decode(hz, rate, names=None, repeats=1, groups=None):
 
 
 def check_rds():
-    rate, secs = 456000, 6
+    return check_rds_at(456000) & check_rds_at(500000, "--dma")
+
+
+def check_rds_at(rate, *mode):
+    secs = 5
     t = np.arange(48000 * secs) / 48000
     left, right = 0.9 * np.sin(2 * np.pi * 1000 * t), 0.9 * np.sin(2 * np.pi * 14000 * t)
     wav = streamed_wav(np.column_stack([left, right]).ravel(), 48000, channels=2)
     words = c_words("-", 102.8, rate, 1, stdin=wav, extra=(
         "--preemph", "0", "--stereo", "--ps", "TESTFM", "--rt", "Hello from the Pi",
-        "--pi", "1234")).astype(np.float64)
+        "--pi", "1234", *mode)).astype(np.float64)
     hz = PLL * 65536.0 / words - 102.8e6
     good, bad, pi, ps, rt = rds_decode(hz[rate // 10:], rate)
     ok = True
     for name, passed, text in (
-            ("blocks", good > 200 and bad == 0, f"{good} good, {bad} bad"),
+            ("blocks", good > 180 and bad == 0, f"{good} good, {bad} bad"),
             ("PI", pi == 0x1234, f"{pi if pi is None else hex(pi)}"),
             ("station name", ps == "TESTFM  ", repr(ps)),
             ("RadioText", rt == "Hello from the Pi", repr(rt)),
             ("total deviation", np.max(np.abs(hz)) < 77000,
              f"{np.max(np.abs(hz)):.0f} Hz peak with loud stereo audio (limit 75000 + rounding)")):
         ok &= passed
-        print(f"{'ok  ' if passed else 'FAIL'} RDS {name}: {text}")
+        print(f"{'ok  ' if passed else 'FAIL'} RDS at {rate} Hz, {name}: {text}")
     return ok
 
 

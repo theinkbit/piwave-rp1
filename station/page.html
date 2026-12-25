@@ -135,7 +135,7 @@ select { min-width: 0; height: 44px; border: 0; border-radius: 4px; background: 
     </header>
     <section class="system" id="system" aria-labelledby="host" hidden>
       <h2 id="host"></h2>
-      <div class="stat"><dl><dt>CPU</dt><dd id="cpu"></dd></dl><svg class="chart" id="cpu-chart" viewBox="0 0 59 44" preserveAspectRatio="none" aria-hidden="true"></svg><div id="cores"></div><p class="note muted" id="core-note">One core is always busy on air.</p></div>
+      <div class="stat"><dl><dt>CPU</dt><dd id="cpu"></dd></dl><svg class="chart" id="cpu-chart" viewBox="0 0 59 44" preserveAspectRatio="none" aria-hidden="true"></svg><div id="cores"></div><p class="note muted" id="core-note">The transmitter needs a whole core.</p></div>
       <div class="stat"><dl><dt>Temperature</dt><dd id="temp"></dd></dl><svg class="chart" id="temp-chart" viewBox="0 0 59 44" preserveAspectRatio="none" aria-hidden="true"></svg><p class="note warn" id="slowed" hidden>The Pi is slowing itself down. Check its cooling and power supply.</p></div>
       <div class="stat"><dl><dt>Memory</dt><dd id="memory"></dd></dl><div class="meter"><i></i></div></div>
       <div class="stat"><dl><dt>Storage</dt><dd id="disk"></dd></dl><div class="meter"><i></i></div></div>
@@ -239,7 +239,7 @@ function meter(id, [used, total]) {
   $(id).closest(".stat").querySelector("i").style.width = 100 * used / total + "%";
 }
 
-function showSystem(s, onAir) {
+function showSystem(s, usesCore) {
   const temp = s.temp[s.temp.length - 1];
   $("system").hidden = false;
   $("host").textContent = s.host;
@@ -249,7 +249,7 @@ function showSystem(s, onAir) {
   chart("cpu-chart", s.cpu, 0, 100);
   chart("temp-chart", s.temp, 30, 90);
   $("cores").innerHTML = s.cores.map(v => `<div class="meter"><i style="width:${Number(v)}%"></i></div>`).join("");
-  $("core-note").hidden = !onAir;
+  $("core-note").hidden = !usesCore;
   $("slowed").hidden = !s.slowed;
   meter("memory", s.memory);
   meter("disk", s.disk);
@@ -266,7 +266,7 @@ function show(s) {
     "on air": s.seconds < 60 ? "On air" : "On air for " + duration(s.seconds), off: "Off air", starting: "Going on air",
     retrying: `Off air, ${s.problem}. Trying again.`
   }[s.state];
-  showSystem(s.system, s.state === "on air");
+  showSystem(s.system, s.state === "on air" && !s.dma);
   $("power").textContent = saved.on_air ? "Go off air" : "Go on air";
   $("power").classList.toggle("on", saved.on_air);
   $("power").disabled = busy;
