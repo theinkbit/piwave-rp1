@@ -1,6 +1,6 @@
 [Unit]
 Description=FM station on GPIO 4 with a control page on port 8080
-After=network-online.target radio-proxy.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]

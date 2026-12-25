@@ -29,13 +29,24 @@ usage: rp1tx <file.wav | -> [options]
                     or garbles them (default 3 for smooth, 4 for words)
   --pty N           RDS programme type 0-31 (European list: 10 pop, 11 rock), default 0
   --ct              send the clock over RDS every minute (needs the Pi's clock right)
+  --ptyn NAME       RDS name for the programme type, up to 8 characters
   --pi HEX          RDS programme code, default 1234
-  --rds-dev KHZ     RDS peak deviation, default 3
+  --ecc HEX         RDS extended country code, such as E1
+  --af LIST         other frequencies carrying the station, such as 98.4,101.2
+  --tp              station carries traffic announcements
+  --ta              traffic announcement on air now
+  --speech          mark the programme as speech, not music
+  --rds-dev KHZ     RDS peak deviation, default 3, at most 10% of --dev
+  --pilot PERCENT   stereo pilot level, default 10
   --order 0-3       MASH noise shaping order; default 3 at >= 88200 Hz, else 1
   --preemph US      pre-emphasis time constant: 50 (default, Europe), 75 (US), 0 = off
   --gain DB         extra gain; peaks past full deviation are clipped. A file is
                     first normalised to its peak, a stream is taken as it comes
   --resample MODE   sinc (default) or linear (matches the Python reference)
+  --control FILE    settings to change on air, one "name value" per line, read again
+                    when the file changes: dev pilot rds-dev live-gain mute ps
+                    ps-scroll ps-hold pty ptyn pi ecc af tp ta speech ct
+  --meters FILE     write the audio level and deviation to FILE ten times a second
   --dma             let the rp1fm kernel module time the updates, see kernel/
   --core N          CPU core to spin on without --dma, default 3
   --no-carrier      run the full timing loop but leave the clock output off
@@ -61,6 +72,20 @@ Many radios only show the 8 character station name. `--ps-scroll smooth` scrolls
 the text through it. Radios often ignore a name until they have seen it a few
 times, so each step is sent three times. Try a different `--ps-hold` if yours
 gets stuck or garbles it.
+
+## Changing settings on air
+
+`--control` names a file with one setting per line. It is read again when it
+changes, so write a new file and rename it into place:
+
+```
+ps MYRADIO
+live-gain -3
+mute 0
+af 98.4,101.2
+```
+
+`dev` can be lowered this way, but not raised above what `--dev` started with.
 
 ## Checks
 

@@ -2,7 +2,8 @@
 
 An FM radio station from a Raspberry Pi 5, using one GPIO pin and no radio
 hardware. It does stereo, RDS (station name, song titles, clock) and streams,
-and has a control page you can open on your phone.
+and has a control page you can open on your phone, with level meters, sound
+processing, a backup stream and full RDS settings.
 
 It only works on the Raspberry Pi 5.
 

@@ -252,6 +252,8 @@ def check_extras():
         os.environ["TZ"] = "Europe/Paris"
         words = c_words("-", 102.8, rate, 1, stdin=streamed_wav(np.zeros(48000 * 12), 48000),
                         extra=("--ps", "TESTFM", "--rt-file", txt, "--pty", "10", "--ct",
+                               "--tp", "--ta", "--speech", "--ecc", "E1", "--ptyn", "NEW BASS",
+                               "--af", "98.4,101.2,107.9",
                                "--dump-time", str(noon - 5))).astype(np.float64)
     groups = []
     hz = PLL * 65536.0 / words - 102.8e6
@@ -274,7 +276,15 @@ def check_extras():
                                     ((b3 & 1) << 5 | b4 >> 11, b4 >> 5 & 63, b4 & 31)):
             tags[kind] = rt[start:start + length + 1]
     announced = any(b[1] >> 11 == 6 and b[1] & 31 == 22 and b[3] == 0x4BD7 for b in groups)
+    named = {b[1] & 1: "".join(chr(v >> 8) + chr(v & 255) for v in b[2:]) for b in groups if b[1] >> 11 == 20}
+    basic = [b for b in groups if b[1] >> 11 == 0]
+    others = {c for b in basic for c in (b[2] >> 8, b[2] & 255)}
     for name, passed, text in (
+            ("flags", all(b[1] >> 10 & 1 for b in groups) and all(b[1] >> 3 & 3 == 2 for b in basic),
+             "traffic station, announcement on, speech"),
+            ("country", any(b[1] >> 11 == 2 and b[2] == 0xE1 for b in groups), "E1"),
+            ("type name", named == {0: "NEW ", 1: "BASS"}, str(named)),
+            ("other frequencies", others == {227, 109, 137, 204}, str(others)),
             ("programme type", all(b[1] >> 5 & 31 == 10 for b in groups), "10 in every group"),
             ("clock", good, "sent once, on the minute, UTC with a +1 h offset"),
             ("RadioText+", announced and tags == {1: "A Title", 4: "Some Artist"}, str(tags)),
@@ -310,11 +320,14 @@ def check_live():
     wav = streamed_wav(np.column_stack([x, x]).ravel(), 48000, channels=2)
     cut = len(wav) * 3 // 7 // 4 * 4
     with tempfile.TemporaryDirectory() as d:
-        out, txt = os.path.join(d, "words.bin"), os.path.join(d, "rt.txt")
+        out, txt, control = (os.path.join(d, name) for name in ("words.bin", "rt.txt", "control"))
+        with open(control, "w") as f:
+            f.write("ps FIRST\npilot 8\n")
         with open(txt, "w") as f:
             f.write("A longer first song title\n")
         p = subprocess.Popen([BIN, "-", "--freq", "102.8", "--rate", str(rate), "--order", "1",
                               "--stereo", "--ps", "TESTFM", "--rt-file", txt, "--live",
+                              "--control", control,
                               "--dump", out], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         try:
             p.stdin.write(wav[:cut])
@@ -322,6 +335,8 @@ def check_live():
             time.sleep(5)
             with open(txt, "w") as f:
                 f.write("Second song\n")
+            with open(control, "w") as f:
+                f.write("ps SECOND\npilot 10\nmute 1\n")
             p.stdin.write(wav[cut:])
             p.stdin.close()
         except BrokenPipeError:
@@ -335,10 +350,21 @@ def check_live():
     good, bad, _, _, _ = rds_decode(hz, rate)
     first = rds_decode(hz[:3 * rate], rate)[4]
     last = rds_decode(hz[-3 * rate:], rate)[4]
+    names = [rds_decode(part, rate)[3].strip() for part in (hz[:3 * rate], hz[-3 * rate:])]
+
+    def tone(part, freq):
+        n = np.arange(rate)
+        return 2 * abs(np.mean((part[:rate] - np.mean(part[:rate])) * np.exp(-2j * np.pi * freq * n / rate)))
+
+    pilots = [round(tone(part, 19000) / 750, 1) for part in (hz[:rate], hz[-rate:])]
+    sound = [round(tone(part, 1000)) for part in (hz[:rate], hz[-rate:])]
     ok = True
     for name, passed, text in (
             ("stall", secs > 8 and good > 300 and bad == 0,
              f"{secs:.1f} s sent from 7 s of audio, RDS blocks {good} good, {bad} bad"),
+            ("name", names == ["FIRST", "SECOND"], str(names)),
+            ("pilot", pilots == [8.0, 10.0], f"{pilots} percent"),
+            ("mute", sound[0] > 10000 and sound[1] < 20, f"1 kHz tone {sound} Hz deviation"),
             ("text before", first == "A longer first song title", repr(first)),
             ("text after", last == "Second song", repr(last))):
         ok &= passed
@@ -353,7 +379,7 @@ def check_exact():
 
 def check_region():
     sys.path.insert(0, os.path.join(ROOT, "station"))
-    from station import programme_code
+    from settings import programme_code
     wanted = {"KGTB": "21C7", "WKTI": "7106", "KZZZ": "54A7", "KAAB": "A101", "KAAA": "AFA1"}
     got = {call: programme_code("america", call) for call in wanted}
     ok = got == wanted

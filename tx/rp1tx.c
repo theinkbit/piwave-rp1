@@ -43,7 +43,6 @@
 #define KAISER_BETA         8.0
 
 #define PILOT_HZ            19000
-#define PILOT_LEVEL         0.1
 #define MPX_LOWPASS_HZ      16500.0
 #define MPX_RATE            456000
 #define DMA_RATE            500000
@@ -56,17 +55,32 @@
 #define READ_CHUNK          4096
 
 #define LIVE_BUFFER_S       2.0
+#define LIVE_LIMIT_S        2.5
 #define LIVE_TRIM           0.001
+#define FADE_S              0.005
+#define METERS_PER_S        20
+
+enum { SCROLL_OFF, SCROLL_WORDS, SCROLL_SMOOTH };
+
+#define AF_MAX              25
+
+struct rds_info {
+    unsigned pi, ecc;
+    int pty, tp, ta, speech, ct, scroll, hold;
+    unsigned char name[8], type_name[8];
+    int type_named, af_count;
+    uint8_t af[AF_MAX];
+};
 
 struct opts {
     const char *path;
-    double freq_mhz, dev_khz, gain_db, preemph_us;
-    int rate, order, core, linear, no_carrier, stereo;
+    double freq_mhz, dev_khz, gain_db, preemph_us, pilot_pct, live_gain_db;
+    int rate, order, core, linear, no_carrier, stereo, mute;
     const char *dump;
-    const char *ps, *rt, *rt_file;
-    int rds, dma, live, ps_scroll, ps_hold, pty, ct;
+    const char *rt, *rt_file, *control, *meters;
+    int rds, dma, live;
     long long dump_time;
-    unsigned pi;
+    struct rds_info info;
     double rds_khz;
 };
 
@@ -148,6 +162,7 @@ struct input {
     double pe_b0, pe_b1, pe_a1, pe_x1[2], pe_y1[2];
 
     float *ring;
+    size_t limit;
     _Atomic size_t widx;
     _Atomic size_t ridx;
     _Atomic int eof;
@@ -297,7 +312,7 @@ static void *reader_thread(void *arg)
     static float tmp[READ_CHUNK * 2];
     size_t w = 0;
     for (;;) {
-        while (w - atomic_load(&in->ridx) + READ_CHUNK > RING_SIZE) {
+        while (w - atomic_load(&in->ridx) + READ_CHUNK > in->limit) {
             if (g_stop)
                 return NULL;
             usleep(2000);
@@ -360,15 +375,13 @@ struct rt_tag {
     int type, start, len;
 };
 
-enum { SCROLL_OFF, SCROLL_WORDS, SCROLL_SMOOTH };
-
 struct rds {
     int on, stereo;
-    uint16_t pi;
+    struct rds_info info, next_info;
+    _Atomic int next_info_ready;
     unsigned char ps[8], rt[64];
-    int scroll, hold_sends;
     int scroll_pos, hold;
-    unsigned char name[8];
+    int af_pos, extra, type_ab;
     int rt_segs;
     int rt_ab;
     struct rt_tag tag[2];
@@ -378,8 +391,6 @@ struct rds {
         struct rt_tag tag[2];
     } next;
     _Atomic int next_ready;
-    uint16_t pty;
-    int ct;
     long long clock0;
     long long minute;
     _Atomic int utc_offset;
@@ -481,17 +492,11 @@ static void rds_init(struct rds *r, const struct opts *o)
         rt = line[0];
     r->on = 1;
     r->stereo = o->stereo;
-    r->pi = (uint16_t)o->pi;
-    r->pty = (uint16_t)(o->pty << 5);
-    r->ct = o->ct;
+    r->info = o->info;
     r->clock0 = o->dump_time;
     r->minute = (r->clock0 ? r->clock0 : (long long)time(NULL)) / 60;
     rds_set_offset(r);
-    rds_text(r->ps, sizeof r->ps, o->ps ? o->ps : "PIWAVE");
-    memcpy(r->name, r->ps, sizeof r->name);
-    r->scroll = o->ps_scroll;
-    r->hold_sends = o->ps_hold ? o->ps_hold
-                  : o->ps_scroll == SCROLL_SMOOTH ? SMOOTH_HOLD : WORDS_HOLD;
+    memcpy(r->ps, r->info.name, sizeof r->ps);
     r->hold = NAME_SENDS;
     if (rt) {
         r->rt_segs = rds_radiotext(r->rt, rt);
@@ -501,33 +506,9 @@ static void rds_init(struct rds *r, const struct opts *o)
     rds_wave_init();
 }
 
-struct text_watch {
-    struct rds *rds;
-    const char *path;
-};
-
-static void *text_thread(void *arg)
+static int hold_sends(const struct rds_info *info)
 {
-    struct text_watch *w = arg;
-    struct rds *r = w->rds;
-    unsigned char last[64], now[64];
-    char line[3][256];
-    memcpy(last, r->rt, sizeof last);
-    while (!g_stop) {
-        usleep(500000);
-        rds_set_offset(r);
-        if (!w->path || atomic_load(&r->next_ready) || !read_text_file(w->path, line))
-            continue;
-        int segs = rds_radiotext(now, line[0]);
-        if (!memcmp(now, last, sizeof last))
-            continue;
-        memcpy(last, now, sizeof last);
-        memcpy(r->next.rt, now, sizeof now);
-        r->next.segs = segs;
-        rds_tags(r->next.tag, line[0], line[1], line[2]);
-        atomic_store(&r->next_ready, 1);
-    }
-    return NULL;
+    return info->hold ? info->hold : info->scroll == SCROLL_SMOOTH ? SMOOTH_HOLD : WORDS_HOLD;
 }
 
 static void rds_scroll(struct rds *r)
@@ -539,23 +520,23 @@ static void rds_scroll(struct rds *r)
         end++;
     if (!r->rt_segs)
         end = 0;
-    if (r->scroll == SCROLL_SMOOTH && end) {
+    if (r->info.scroll == SCROLL_SMOOTH && end) {
         unsigned char strip[8 + 1 + 64 + 2 + 8];
         int back = 8 + 1 + end + 2;
         memset(strip, ' ', sizeof strip);
-        memcpy(strip, r->name, 8);
+        memcpy(strip, r->info.name, 8);
         memcpy(strip + 9, r->rt, (size_t)end);
-        memcpy(strip + back, r->name, 8);
+        memcpy(strip + back, r->info.name, 8);
         p = p + SMOOTH_STEP < back ? p + SMOOTH_STEP : back;
         memcpy(r->ps, strip + p, sizeof r->ps);
-        r->hold = p == back ? NAME_SENDS : r->hold_sends;
+        r->hold = p == back ? NAME_SENDS : hold_sends(&r->info);
         r->scroll_pos = p == back ? 0 : p;
         return;
     }
     while (p < end && r->rt[p] == ' ')
         p++;
     if (p >= end) {
-        memcpy(r->ps, r->name, sizeof r->ps);
+        memcpy(r->ps, r->info.name, sizeof r->ps);
         r->scroll_pos = 0;
         r->hold = NAME_SENDS;
         return;
@@ -571,7 +552,7 @@ static void rds_scroll(struct rds *r)
     memset(r->ps, ' ', sizeof r->ps);
     memcpy(r->ps, &r->rt[p], (size_t)n);
     r->scroll_pos = p + n;
-    r->hold = r->hold_sends;
+    r->hold = hold_sends(&r->info);
 }
 
 static void rds_clock(struct rds *r, uint16_t b[4], long long minute)
@@ -601,10 +582,57 @@ static void rds_plus(struct rds *r, uint16_t b[4])
     }
 }
 
+static void rds_extra(struct rds *r, uint16_t b[4])
+{
+    const struct rds_info *info = &r->info;
+    int at = r->extra++ % 3;
+    if (info->ecc && (at == 0 || !info->type_named)) {
+        b[1] = 0x1000;
+        b[2] = (uint16_t)info->ecc;
+        b[3] = 0;
+        return;
+    }
+    const unsigned char *t = &info->type_name[at == 2 ? 4 : 0];
+    b[1] = (uint16_t)(0xA000 | r->type_ab | (at == 2));
+    b[2] = (uint16_t)(t[0] << 8 | t[1]);
+    b[3] = (uint16_t)(t[2] << 8 | t[3]);
+}
+
+static unsigned rds_af(struct rds *r)
+{
+    const struct rds_info *info = &r->info;
+    unsigned pair[2];
+    for (int i = 0; i < 2; i++) {
+        int at = r->af_pos + i;
+        pair[i] = at == 0 ? 224u + (unsigned)info->af_count : at <= info->af_count ? info->af[at - 1] : 205;
+    }
+    r->af_pos = r->af_pos + 2 > info->af_count ? 0 : r->af_pos + 2;
+    return pair[0] << 8 | pair[1];
+}
+
+static void rds_new_info(struct rds *r)
+{
+    const struct rds_info old = r->info;
+    r->info = r->next_info;
+    if (memcmp(old.name, r->info.name, sizeof old.name) || old.scroll != r->info.scroll) {
+        memcpy(r->ps, r->info.name, sizeof r->ps);
+        r->ps_seg = r->scroll_pos = r->group = 0;
+        r->hold = NAME_SENDS;
+    }
+    if (memcmp(old.type_name, r->info.type_name, sizeof old.type_name))
+        r->type_ab ^= 0x10;
+    r->af_pos = 0;
+}
+
 static void rds_next_group(struct rds *r)
 {
     static const uint16_t offset[4] = { 0x0FC, 0x198, 0x168, 0x1B4 };
-    uint16_t b[4] = { r->pi };
+    if (atomic_load_explicit(&r->next_info_ready, memory_order_acquire)) {
+        rds_new_info(r);
+        atomic_store_explicit(&r->next_info_ready, 0, memory_order_release);
+    }
+    const struct rds_info *info = &r->info;
+    uint16_t b[4] = { (uint16_t)info->pi };
     if (atomic_load_explicit(&r->next_ready, memory_order_acquire)) {
         memcpy(r->rt, r->next.rt, sizeof r->rt);
         memcpy(r->tag, r->next.tag, sizeof r->tag);
@@ -615,19 +643,22 @@ static void rds_next_group(struct rds *r)
         atomic_store_explicit(&r->next_ready, 0, memory_order_release);
     }
     long long minute = r->minute;
-    if (r->ct) {
+    if (info->ct) {
         minute = r->clock0 ? (long long)(r->clock0 + r->groups * (RDS_GROUP_BITS / 1187.5)) / 60
                            : (long long)time(NULL) / 60;
     }
     r->groups++;
-    int cycle = r->scroll == SCROLL_SMOOTH ? 5 : 2;
+    int cycle = info->scroll == SCROLL_SMOOTH ? 5 : 2;
+    int extras = info->ecc || info->type_named;
     if (minute != r->minute) {
         r->minute = minute;
         rds_clock(r, b, minute);
-    } else if (r->group == cycle - 1 && r->rt_segs) {
+    } else if (r->group == cycle - 1 && (r->rt_segs || extras)) {
         r->group = 0;
         r->others = (r->others + 1) % 8;
-        if (r->others % 4 == 3 && r->tag[0].len) {
+        if (extras && (r->others % 8 == 5 || !r->rt_segs)) {
+            rds_extra(r, b);
+        } else if (r->others % 4 == 3 && r->tag[0].len) {
             rds_plus(r, b);
         } else {
             const unsigned char *t = &r->rt[r->rt_seg * 4];
@@ -639,16 +670,16 @@ static void rds_next_group(struct rds *r)
     } else {
         const unsigned char *t = &r->ps[r->ps_seg * 2];
         r->group = (r->group + 1) % cycle;
-        b[1] = (uint16_t)(0x0008 | r->ps_seg);
+        b[1] = (uint16_t)(!!info->ta << 4 | !info->speech << 3 | r->ps_seg);
         if (r->ps_seg == 3 && r->stereo)
             b[1] |= 0x0004;
-        b[2] = 0xE0CD;
+        b[2] = (uint16_t)rds_af(r);
         b[3] = (uint16_t)(t[0] << 8 | t[1]);
         r->ps_seg = (r->ps_seg + 1) % 4;
-        if (r->scroll && r->ps_seg == 0)
+        if (info->scroll && r->ps_seg == 0)
             rds_scroll(r);
     }
-    b[1] |= r->pty;
+    b[1] |= (uint16_t)(!!info->tp << 10 | info->pty << 5);
 
     int n = 0;
     for (int k = 0; k < 4; k++) {
@@ -688,11 +719,24 @@ static inline double rds_next(struct rds *r, uint32_t rate)
 
 enum { GEN_OK, GEN_UNDERRUN, GEN_DONE };
 
+struct levels {
+    double dev, audio, scale, pilot_dev, rds_dev, fade;
+};
+
+struct meters {
+    _Atomic float left, right, dev, buffer;
+    _Atomic int starved;
+};
+
 struct gen {
     struct input *in;
-    double rate, in_rate, base, dev, dev_scale;
-    double audio_level;
-    double rds_dev;
+    double rate, in_rate, base;
+    struct levels lv, next_lv;
+    _Atomic int next_lv_ready;
+    double fade, scale;
+    struct meters meters;
+    float peak[3];
+    uint32_t tick;
     struct rds rds;
     int order, linear, stereo;
     uint32_t rate_hz, pilot_step, pilot_steps;
@@ -729,6 +773,41 @@ static void wave_init(struct gen *g)
 static inline float frame_at(const struct input *in, int64_t j, int c)
 {
     return in->ring[((size_t)j & RING_MASK) * in->nch + c];
+}
+
+static struct levels levels_from(const struct gen *g, const struct opts *o)
+{
+    double dev = o->dev_khz * 1e3, pilot = o->pilot_pct / 100;
+    double rds = fmin(o->rds_khz, 0.1 * o->dev_khz);
+    return (struct levels){
+        .dev = dev,
+        .audio = 1.0 - (o->stereo ? pilot : 0) - (o->rds ? rds / o->dev_khz : 0),
+        .scale = dev * (g->scale * pow(10, o->gain_db / 20)),
+        .pilot_dev = pilot * dev,
+        .rds_dev = rds * 1e3,
+        .fade = o->mute ? 0 : pow(10, o->live_gain_db / 20),
+    };
+}
+
+static void raise_peak(_Atomic float *shown, float *peak)
+{
+    if (*peak > atomic_load_explicit(shown, memory_order_relaxed))
+        atomic_store_explicit(shown, *peak, memory_order_relaxed);
+    *peak = 0;
+}
+
+static void gen_housekeeping(struct gen *g, double buffered)
+{
+    g->tick = g->rate_hz / METERS_PER_S;
+    raise_peak(&g->meters.left, &g->peak[0]);
+    raise_peak(&g->meters.right, &g->peak[1]);
+    raise_peak(&g->meters.dev, &g->peak[2]);
+    atomic_store_explicit(&g->meters.buffer, (float)(buffered / g->in_rate), memory_order_relaxed);
+    atomic_store_explicit(&g->meters.starved, g->starved, memory_order_relaxed);
+    if (atomic_load_explicit(&g->next_lv_ready, memory_order_acquire)) {
+        g->lv = g->next_lv;
+        atomic_store_explicit(&g->next_lv_ready, 0, memory_order_release);
+    }
 }
 
 static inline int gen_next(struct gen *g, uint32_t *word)
@@ -814,19 +893,30 @@ static inline int gen_next(struct gen *g, uint32_t *word)
     int64_t keep = j - SINC_HALF;
     atomic_store_explicit(&in->ridx, keep > 0 ? (size_t)keep : 0, memory_order_release);
 
-    double limit = g->dev * g->audio_level, sub = 0, x = aud[0];
+    if (g->tick-- == 0)
+        gen_housekeeping(g, (double)(end - j));
+    g->peak[0] = fmaxf(g->peak[0], fabsf((float)aud[0]));
+    g->peak[1] = fmaxf(g->peak[1], fabsf((float)aud[in->nch - 1]));
+    const struct levels *lv = &g->lv;
+    double limit = lv->dev * lv->audio, sub = 0, x = aud[0];
     if (g->stereo || g->rds.on) {
         if (++g->pilot_step == g->pilot_steps)
             g->pilot_step = 0;
         const double pilot = g->wave[g->pilot_step].pilot;
         if (g->stereo) {
             x = 0.5 * (aud[0] + aud[1]) + 0.5 * (aud[0] - aud[1]) * g->wave[g->pilot_step].stereo;
-            sub = PILOT_LEVEL * g->dev * pilot;
+            sub = lv->pilot_dev * pilot;
         }
         if (g->rds.on)
-            sub += g->rds_dev * rds_next(&g->rds, g->rate_hz) * g->wave[g->pilot_step].rds;
+            sub += lv->rds_dev * rds_next(&g->rds, g->rate_hz) * g->wave[g->pilot_step].rds;
     }
-    double d = g->dev_scale * g->audio_level * x;
+    double d = lv->scale * lv->audio * x;
+    if (g->fade != lv->fade) {
+        g->fade += (lv->fade - g->fade) / (FADE_S * g->rate);
+        if (fabs(lv->fade - g->fade) < 1e-4)
+            g->fade = lv->fade;
+    }
+    d *= g->fade;
     if (d > limit) {
         d = limit;
         g->clipped++;
@@ -835,6 +925,7 @@ static inline int gen_next(struct gen *g, uint32_t *word)
         g->clipped++;
     }
     d += sub;
+    g->peak[2] = fmaxf(g->peak[2], fabsf((float)d));
     double dw = (PLL_SYS_HZ * 65536.0) / (g->base + d);
 
     int64_t w;
@@ -1067,6 +1158,189 @@ static void dump_words(struct gen *g, const char *path)
     printf("Wrote %u divider words to %s\n", n, path);
 }
 
+static int number_in(const char *text, double low, double high, double *out)
+{
+    char *end;
+    double v = strtod(text ? text : "", &end);
+    if (!text || end == text || *end || !(v >= low && v <= high))
+        return 0;
+    *out = v;
+    return 1;
+}
+
+static int whole_in(const char *text, int low, int high, int *out)
+{
+    double v;
+    if (!number_in(text, low, high, &v) || v != floor(v))
+        return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static int hex_in(const char *text, unsigned low, unsigned high, unsigned *out)
+{
+    char *end;
+    unsigned long v = strtoul(text ? text : "", &end, 16);
+    if (!text || end == text || *end || v < low || v > high)
+        return 0;
+    *out = (unsigned)v;
+    return 1;
+}
+
+static int set_frequencies(struct rds_info *info, const char *text)
+{
+    int n = 0;
+    uint8_t af[AF_MAX];
+    while (*text) {
+        char *end;
+        long code = lrint((strtod(text, &end) - 87.5) * 10);
+        if (end == text || code < 1 || code > 204 || n == AF_MAX || (*end && *end != ','))
+            return 0;
+        af[n++] = (uint8_t)code;
+        text = *end ? end + 1 : end;
+    }
+    memcpy(info->af, af, (size_t)n);
+    info->af_count = n;
+    return 1;
+}
+
+static int set_live(struct opts *o, const char *name, const char *value)
+{
+    struct rds_info *info = &o->info;
+    const struct { const char *name; int *flag; } flags[] = {
+        { "tp", &info->tp }, { "ta", &info->ta }, { "speech", &info->speech },
+        { "ct", &info->ct }, { "mute", &o->mute },
+    };
+    for (size_t i = 0; i < sizeof flags / sizeof *flags; i++)
+        if (!strcmp(name, flags[i].name))
+            return whole_in(value ? value : "1", 0, 1, flags[i].flag);
+    if (!strcmp(name, "ps")) {
+        rds_text(info->name, sizeof info->name, value);
+        return 1;
+    }
+    if (!strcmp(name, "ptyn")) {
+        rds_text(info->type_name, sizeof info->type_name, value);
+        info->type_named = *value != 0;
+        return 1;
+    }
+    if (!strcmp(name, "ps-scroll")) {
+        info->scroll = !strcmp(value, "smooth") ? SCROLL_SMOOTH : !strcmp(value, "words") ? SCROLL_WORDS : SCROLL_OFF;
+        return info->scroll || !strcmp(value, "off");
+    }
+    if (!strcmp(name, "af"))
+        return set_frequencies(info, value);
+    if (!strcmp(name, "ps-hold"))
+        return whole_in(value, 1, 100, &info->hold);
+    if (!strcmp(name, "pty"))
+        return whole_in(value, 0, 31, &info->pty);
+    if (!strcmp(name, "pi"))
+        return hex_in(value, 1, 0xFFFF, &info->pi);
+    if (!strcmp(name, "ecc"))
+        return hex_in(value, 0, 0xFF, &info->ecc);
+    if (!strcmp(name, "dev"))
+        return number_in(value, 0.1, 200, &o->dev_khz);
+    if (!strcmp(name, "pilot"))
+        return number_in(value, 5, 12, &o->pilot_pct);
+    if (!strcmp(name, "rds-dev"))
+        return number_in(value, 0.1, 20, &o->rds_khz);
+    if (!strcmp(name, "live-gain"))
+        return number_in(value, -60, 12, &o->live_gain_db);
+    return 0;
+}
+
+static void read_control(struct opts *o)
+{
+    char line[256];
+    FILE *f = fopen(o->control, "r");
+    if (!f)
+        return;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *value = strchr(line, ' ');
+        if (value)
+            *value++ = 0;
+        if (*line && !set_live(o, line, value ? value : ""))
+            printf("[warn] ignored \"%s\" in %s\n", line, o->control);
+    }
+    fclose(f);
+}
+
+struct watcher {
+    struct gen *g;
+    struct opts o;
+};
+
+static double decibels(float peak)
+{
+    return fmax(-90, 20 * log10(fmax(1e-9, peak)));
+}
+
+static void write_meters(struct gen *g, const char *path)
+{
+    char temp[512];
+    snprintf(temp, sizeof temp, "%s.new", path);
+    FILE *f = fopen(temp, "w");
+    if (!f)
+        return;
+    fprintf(f, "{\"left\": %.1f, \"right\": %.1f, \"deviation\": %.1f, \"buffer\": %.2f, \"starved\": %s}\n",
+            decibels(atomic_exchange(&g->meters.left, 0)), decibels(atomic_exchange(&g->meters.right, 0)),
+            atomic_exchange(&g->meters.dev, 0) / 1e3, atomic_load(&g->meters.buffer),
+            atomic_load(&g->meters.starved) ? "true" : "false");
+    if (!fclose(f))
+        rename(temp, path);
+}
+
+static void check_text(struct rds *r, const char *path, unsigned char last[64])
+{
+    unsigned char now[64];
+    char line[3][256];
+    if (atomic_load(&r->next_ready) || !read_text_file(path, line))
+        return;
+    int segs = rds_radiotext(now, line[0]);
+    if (!memcmp(now, last, sizeof now))
+        return;
+    memcpy(last, now, sizeof now);
+    memcpy(r->next.rt, now, sizeof now);
+    r->next.segs = segs;
+    rds_tags(r->next.tag, line[0], line[1], line[2]);
+    atomic_store(&r->next_ready, 1);
+}
+
+static void *watch_thread(void *arg)
+{
+    struct watcher *w = arg;
+    struct gen *g = w->g;
+    struct opts *o = &w->o;
+    const double max_dev = o->dev_khz;
+    unsigned char last[64];
+    struct timespec seen = { 0 };
+    struct stat st;
+    memcpy(last, g->rds.rt, sizeof last);
+    while (!g_stop) {
+        usleep(100000);
+        if (o->rds)
+            rds_set_offset(&g->rds);
+        if (o->rds && o->rt_file)
+            check_text(&g->rds, o->rt_file, last);
+        if (o->meters)
+            write_meters(g, o->meters);
+        if (!o->control || stat(o->control, &st) ||
+            (st.st_mtim.tv_sec == seen.tv_sec && st.st_mtim.tv_nsec == seen.tv_nsec) ||
+            atomic_load(&g->next_lv_ready) || atomic_load(&g->rds.next_info_ready))
+            continue;
+        seen = st.st_mtim;
+        read_control(o);
+        o->dev_khz = fmin(o->dev_khz, max_dev);
+        g->next_lv = levels_from(g, o);
+        atomic_store(&g->next_lv_ready, 1);
+        if (o->rds) {
+            g->rds.next_info = o->info;
+            atomic_store(&g->rds.next_info_ready, 1);
+        }
+    }
+    return NULL;
+}
+
 static void usage(int) __attribute__((noreturn));
 static void usage(int code)
 {
@@ -1087,13 +1361,24 @@ static void usage(int code)
 "                    or garbles them (default 3 for smooth, 4 for words)\n"
 "  --pty N           RDS programme type 0-31 (European list: 10 pop, 11 rock), default 0\n"
 "  --ct              send the clock over RDS every minute (needs the Pi's clock right)\n"
+"  --ptyn NAME       RDS name for the programme type, up to 8 characters\n"
 "  --pi HEX          RDS programme code, default 1234\n"
-"  --rds-dev KHZ     RDS peak deviation, default 3\n"
+"  --ecc HEX         RDS extended country code, such as E1\n"
+"  --af LIST         other frequencies carrying the station, such as 98.4,101.2\n"
+"  --tp              station carries traffic announcements\n"
+"  --ta              traffic announcement on air now\n"
+"  --speech          mark the programme as speech, not music\n"
+"  --rds-dev KHZ     RDS peak deviation, default 3, at most 10% of --dev\n"
+"  --pilot PERCENT   stereo pilot level, default 10\n"
 "  --order 0-3       MASH noise shaping order; default 3 at >= 88200 Hz, else 1\n"
 "  --preemph US      pre-emphasis time constant: 50 (default, Europe), 75 (US), 0 = off\n"
 "  --gain DB         extra gain; peaks past full deviation are clipped. A file is\n"
 "                    first normalised to its peak, a stream is taken as it comes\n"
 "  --resample MODE   sinc (default) or linear (matches the Python reference)\n"
+"  --control FILE    settings to change on air, one \"name value\" per line, read again\n"
+"                    when the file changes: dev pilot rds-dev live-gain mute ps\n"
+"                    ps-scroll ps-hold pty ptyn pi ecc af tp ta speech ct\n"
+"  --meters FILE     write the audio level and deviation to FILE ten times a second\n"
 "  --dma             let the rp1fm kernel module time the updates, see kernel/\n"
 "  --core N          CPU core to spin on without --dma, default 3\n"
 "  --no-carrier      run the full timing loop but leave the clock output off\n"
@@ -1107,19 +1392,21 @@ static void usage(int code)
 static void parse_opts(struct opts *o, int argc, char **argv)
 {
     static const struct option longopts[] = {
-        { "freq", 1, 0, 'f' }, { "dev", 1, 0, 'd' }, { "rate", 1, 0, 'r' },
-        { "order", 1, 0, 'o' }, { "preemph", 1, 0, 'p' }, { "gain", 1, 0, 'g' },
-        { "resample", 1, 0, 's' }, { "core", 1, 0, 'c' }, { "no-carrier", 0, 0, 'n' },
-        { "dump", 1, 0, 'D' }, { "stereo", 0, 0, 'S' }, { "ps", 1, 0, 'P' },
-        { "rt", 1, 0, 'T' }, { "rt-file", 1, 0, 'F' }, { "live", 0, 0, 'L' }, { "dma", 0, 0, 'M' },
-        { "ps-scroll", 1, 0, 'W' }, { "ps-hold", 1, 0, 'H' },
-        { "pty", 1, 0, 'Y' }, { "ct", 0, 0, 'C' }, { "dump-time", 1, 0, 'E' },
-        { "pi", 1, 0, 'I' }, { "rds-dev", 1, 0, 'R' }, { "help", 0, 0, 'h' }, { 0 } };
-    int c;
-    while ((c = getopt_long(argc, argv, "h", longopts, NULL)) != -1) {
+        { "freq", 1, 0, 'f' }, { "rate", 1, 0, 'r' }, { "order", 1, 0, 'o' },
+        { "preemph", 1, 0, 'p' }, { "gain", 1, 0, 'g' }, { "resample", 1, 0, 's' },
+        { "core", 1, 0, 'c' }, { "no-carrier", 0, 0, 'n' }, { "dump", 1, 0, 'D' },
+        { "stereo", 0, 0, 'S' }, { "rt", 1, 0, 'T' }, { "rt-file", 1, 0, 'F' },
+        { "live", 0, 0, 'L' }, { "dma", 0, 0, 'M' }, { "dump-time", 1, 0, 'E' },
+        { "control", 1, 0, 'C' }, { "meters", 1, 0, 'V' }, { "help", 0, 0, 'h' },
+        { "dev", 1, 0, 1 }, { "pilot", 1, 0, 1 }, { "rds-dev", 1, 0, 1 },
+        { "ps", 1, 0, 2 }, { "ps-scroll", 1, 0, 1 }, { "ps-hold", 1, 0, 1 },
+        { "pty", 1, 0, 1 }, { "ptyn", 1, 0, 1 }, { "pi", 1, 0, 1 }, { "ecc", 1, 0, 1 },
+        { "af", 1, 0, 1 }, { "tp", 0, 0, 1 }, { "ta", 0, 0, 1 }, { "speech", 0, 0, 1 },
+        { "ct", 0, 0, 1 }, { 0 } };
+    int c, at = 0;
+    while ((c = getopt_long(argc, argv, "h", longopts, &at)) != -1) {
         switch (c) {
         case 'f': o->freq_mhz = atof(optarg); break;
-        case 'd': o->dev_khz = atof(optarg); break;
         case 'r': o->rate = atoi(optarg); break;
         case 'o': o->order = atoi(optarg); break;
         case 'p': o->preemph_us = atof(optarg); break;
@@ -1132,22 +1419,19 @@ static void parse_opts(struct opts *o, int argc, char **argv)
         case 'n': o->no_carrier = 1; break;
         case 'D': o->dump = optarg; break;
         case 'S': o->stereo = 1; break;
-        case 'P': o->ps = optarg; break;
         case 'T': o->rt = optarg; break;
         case 'F': o->rt_file = optarg; break;
         case 'L': o->live = 1; break;
         case 'M': o->dma = 1; break;
-        case 'W':
-            if (!strcmp(optarg, "smooth")) o->ps_scroll = SCROLL_SMOOTH;
-            else if (!strcmp(optarg, "words")) o->ps_scroll = SCROLL_WORDS;
-            else usage(2);
-            break;
-        case 'Y': o->pty = atoi(optarg); break;
-        case 'C': o->ct = 1; break;
         case 'E': o->dump_time = atoll(optarg); break;
-        case 'H': o->ps_hold = atoi(optarg); break;
-        case 'I': o->pi = (unsigned)strtoul(optarg, NULL, 16); break;
-        case 'R': o->rds_khz = atof(optarg); break;
+        case 'C': o->control = optarg; break;
+        case 'V': o->meters = optarg; break;
+        case 1:
+        case 2:
+            o->rds |= c == 2;
+            if (!set_live(o, longopts[at].name, optarg))
+                die("--%s can't be \"%s\"", longopts[at].name, optarg ? optarg : "");
+            break;
         case 'h': usage(0);
         default: usage(2);
         }
@@ -1155,7 +1439,7 @@ static void parse_opts(struct opts *o, int argc, char **argv)
     if (optind + 1 != argc)
         usage(2);
     o->path = argv[optind];
-    o->rds = o->ps || o->rt || o->rt_file;
+    o->rds |= o->rt || o->rt_file;
     int mpx = o->stereo || o->rds;
     if (!o->rate)
         o->rate = o->dma ? DMA_RATE : mpx ? MPX_RATE : 88200;
@@ -1163,10 +1447,8 @@ static void parse_opts(struct opts *o, int argc, char **argv)
         o->order = o->rate >= 88200 ? 3 : 1;
     if (mpx && o->rate < 152000)
         die("--stereo and RDS need --rate of at least 152000");
-    if (o->ps_hold < 0 || o->ps_hold > 100 || o->pty < 0 || o->pty > 31)
-        die("--ps-hold must be 1-100 and --pty 0-31");
-    if (o->rds && (o->pi == 0 || o->pi > 0xFFFF || o->rds_khz <= 0 || o->rds_khz > 0.1 * o->dev_khz))
-        die("--pi must be 1-FFFF hex, --rds-dev above 0 and at most 10%% of --dev");
+    if (o->rds && o->rds_khz > 0.1 * o->dev_khz)
+        die("--rds-dev must be at most 10%% of --dev");
     if (o->order > 3 || o->rate < 8000 || o->rate > 1000000 || o->dev_khz <= 0 ||
         (o->freq_mhz * 1e3 - o->dev_khz) * 1e3 < FREQ_MIN_HZ ||
         (o->freq_mhz * 1e3 + o->dev_khz) * 1e3 > FREQ_MAX_HZ ||
@@ -1186,9 +1468,14 @@ static void parse_opts(struct opts *o, int argc, char **argv)
 int main(int argc, char **argv)
 {
     struct opts o = { .freq_mhz = 97.3, .dev_khz = 75, .preemph_us = 50,
-                      .order = -1, .core = 3, .pi = 0x1234, .rds_khz = 3 };
+                      .order = -1, .core = 3, .rds_khz = 3, .pilot_pct = 10,
+                      .info = { .pi = 0x1234, .name = "PIWAVE  " } };
     parse_opts(&o, argc, argv);
+    const double max_dev = o.dev_khz;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (o.control)
+        read_control(&o);
+    o.dev_khz = fmin(o.dev_khz, max_dev);
     install_handlers();
 
     static struct input in;
@@ -1198,22 +1485,17 @@ int main(int argc, char **argv)
 
     static struct gen g;
     g = (struct gen){ .in = &in, .rate = o.rate, .in_rate = in.rate, .base = o.freq_mhz * 1e6,
-                     .dev = o.dev_khz * 1e3, .order = o.order, .linear = o.linear,
-                     .stereo = o.stereo, .rate_hz = (uint32_t)o.rate,
-                     .n_out = UINT64_MAX,
-                     .audio_level = 1.0 - (o.stereo ? PILOT_LEVEL : 0) -
-                                    (o.rds ? o.rds_khz / o.dev_khz : 0),
-                     .rds_dev = o.rds_khz * 1e3 };
+                     .order = o.order, .linear = o.linear, .stereo = o.stereo,
+                     .rate_hz = (uint32_t)o.rate, .n_out = UINT64_MAX, .scale = 0.95 };
     if (o.rds)
         rds_init(&g.rds, &o);
     if (o.stereo || o.rds)
         wave_init(&g);
-    double scale = 0.95;
     if (in.data_start >= 0) {
         double peak;
         uint64_t frames;
         prescan(&in, &peak, &frames);
-        scale = 0.95 / fmax(1e-9, peak);
+        g.scale = 0.95 / fmax(1e-9, peak);
         g.n_out = (uint64_t)llrint((double)(frames * (uint64_t)o.rate) / (double)in.rate);
         if (g.n_out < 1)
             g.n_out = 1;
@@ -1225,14 +1507,16 @@ int main(int argc, char **argv)
     }
     g.live = in.data_start < 0 && (o.live || !o.dump);
     g.buffer = fmin(LIVE_BUFFER_S * in.rate, RING_SIZE / 2);
-    g.dev_scale = g.dev * (scale * pow(10, o.gain_db / 20));
+    in.limit = g.live ? (size_t)fmin(LIVE_LIMIT_S * in.rate + READ_CHUNK, RING_SIZE) : RING_SIZE;
+    g.lv = levels_from(&g, &o);
+    g.fade = g.lv.fade;
 
     printf("carrier %g MHz, dev %g kHz, %s | MASH order %d @ %d Hz | pre-emphasis %g us\n",
            o.freq_mhz, o.dev_khz, o.stereo ? "stereo" : "mono", o.order, o.rate, o.preemph_us);
 
     if (o.rds)
         printf("RDS: PI %04X, station name \"%.8s\", dev %g kHz\n",
-               o.pi, (const char *)g.rds.ps, o.rds_khz);
+               o.info.pi, (const char *)g.rds.ps, o.rds_khz);
 
     in.ring = calloc(RING_SIZE * in.nch, sizeof *in.ring);
     if (!in.ring)
@@ -1245,11 +1529,12 @@ int main(int argc, char **argv)
     pthread_t th;
     if (pthread_create(&th, NULL, reader_thread, &in))
         die("can't start reader thread");
-    static struct text_watch watch;
-    if (o.rds) {
-        watch = (struct text_watch){ &g.rds, o.rt_file };
-        if (pthread_create(&th, NULL, text_thread, &watch))
-            die("can't start text thread");
+    static struct watcher watcher;
+    if (o.rds || o.control || o.meters) {
+        watcher = (struct watcher){ &g, o };
+        watcher.o.dev_khz = max_dev;
+        if (pthread_create(&th, NULL, watch_thread, &watcher))
+            die("can't start watcher thread");
     }
     while (!g_stop && !atomic_load(&in.eof) &&
            atomic_load(&in.widx) < (size_t)(g.live ? g.buffer : in.rate))

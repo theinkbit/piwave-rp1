@@ -1,311 +1,260 @@
 #!/usr/bin/env python3
-import collections, ipaddress, json, os, re, shutil, signal, socket, subprocess, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import collections, json, os, select, signal, subprocess, threading, time
+
+import audio
+from monitor import Monitor
+from nowplaying import POLL_S, SONG_FORMAT, describe, load, song_text, write_text
+from settings import MOMENTARY, Settings, programme_code
+from web import serve
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-from nowplaying import MAX_CHARS, POLL_S, SONG_FORMAT, describe, load, plain, song_text, write_text
-
 SETTINGS = os.path.join(HERE, "settings.json")
-RT_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "piwave-rt.txt")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+RT_FILE = os.path.join(RUNTIME, "piwave-rt.txt")
+CONTROL_FILE = os.path.join(RUNTIME, "piwave-control.txt")
+METERS_FILE = os.path.join(RUNTIME, "piwave-meters.json")
 PORT = int(os.environ.get("PORT", "8080"))
 
-DEFAULTS = {
-    "stream": "http://localhost:7233/live.mp3", "nowplaying": "",
-    "on_air": True, "freq": 102.8, "stereo": True,
-    "bass": 0.0, "volume": 0.0, "compressor": True,
-    "name": "PIWAVE", "text": "", "scroll": "smooth", "pty": 10, "clock": True,
-    "region": "world", "code": "",
-    "show": "song", "format": "", "artist": "", "title": "",
-}
-TEXT_SETTINGS = {"show", "text", "format", "artist", "title"}
-PREEMPHASIS_US = {"world": 50, "america": 75}
-DEFAULT_CODE = "1234"
-
-
-def number(low, high, digits=1):
-    def check(v):
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
-            raise ValueError(f"must be between {low} and {high}")
-        return round(v, digits) if digits else int(v)
-    return check
-
-
-def flag(v):
-    if not isinstance(v, bool):
-        raise ValueError("must be on or off")
-    return v
-
-
-def text(limit):
-    def check(v):
-        if not isinstance(v, str):
-            raise ValueError("must be text")
-        return plain(v)[:limit].strip()
-    return check
-
-
-def song_format(v):
-    v = text(MAX_CHARS)(v)
-    if v and "{artist}" not in v and "{title}" not in v:
-        raise ValueError("must include {artist} or {title}")
-    return v
-
-
-def programme_code(region, code):
-    code = code or DEFAULT_CODE
-    if region == "america" and re.fullmatch("[KW][A-Z]{3}", code):
-        a, b, c = (ord(letter) - ord("A") for letter in code[1:])
-        code = f"{(4096 if code[0] == 'K' else 21672) + a * 676 + b * 26 + c:04X}"
-        if code[1] == "0":
-            code = f"A{code[0]}{code[2:]}"
-        if code[2:] == "00":
-            code = f"AF{code[:2]}"
-    if not re.fullmatch("[1-9A-F][0-9A-F]{3}", code):
-        raise ValueError("must be a call sign like KABC, or 4 characters from 0-9 and A-F" if region == "america"
-                         else "must be 4 characters from 0-9 and A-F, not starting with 0")
-    return code
-
-
-def fit_region(s):
-    if s["region"] == "america":
-        s["freq"] = round(min(107.9, max(87.9, 87.9 + 0.2 * round((s["freq"] - 87.9) / 0.2))), 1)
-
-
-def one_of(*options):
-    def check(v):
-        if v not in options:
-            raise ValueError(f"must be one of {', '.join(options)}")
-        return v
-    return check
-
-
-EDITABLE = {
-    "on_air": flag, "freq": number(87.5, 108), "stereo": flag,
-    "bass": number(-20, 6), "volume": number(-20, 0), "compressor": flag,
-    "name": text(8), "text": text(MAX_CHARS), "scroll": one_of("off", "words", "smooth"),
-    "pty": number(0, 31, 0), "clock": flag,
-    "region": one_of(*PREEMPHASIS_US), "code": lambda v: text(4)(v).upper(),
-    "show": one_of("song", "message", "both"), "format": song_format,
-    "artist": text(MAX_CHARS), "title": text(MAX_CHARS),
-}
-
-
-def log(msg):
-    print(msg, flush=True)
+STALL_S = 8
+CHECK_MAIN_S = 30
+QUIET_DB = -50
 
 
 def run(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 
-class Monitor:
-    INTERVAL = 2
-
-    def __init__(self):
-        self.cores = []
-        self.cpu = collections.deque(maxlen=60)
-        self.temp = collections.deque(maxlen=60)
-        self.slowed = False
-
-    @staticmethod
-    def read_cpu():
-        times = []
-        with open("/proc/stat") as f:
-            for line in f:
-                if line.startswith("cpu"):
-                    t = [int(n) for n in line.split()[1:9]]
-                    times.append((sum(t), t[3] + t[4]))
-        return times
-
-    @staticmethod
-    def read_temp():
-        try:
-            with open("/sys/class/thermal/thermal_zone0/temp") as f:
-                return round(int(f.read()) / 1000, 1)
-        except OSError:
-            return None
-
-    @staticmethod
-    def read_slowed():
-        try:
-            out = run("vcgencmd", "get_throttled").stdout
-            return bool(int(out.split("=")[1], 16) & 0xF)
-        except (OSError, IndexError, ValueError):
-            return False
-
-    def loop(self):
-        before, count = self.read_cpu(), 0
-        while True:
-            time.sleep(self.INTERVAL)
-            now = self.read_cpu()
-            busy = [round(100 * (1 - (n[1] - b[1]) / max(1, n[0] - b[0]))) for b, n in zip(before, now)]
-            before = now
-            self.cores = [min(100, max(0, b)) for b in busy[1:]]
-            self.cpu.append(min(100, max(0, busy[0])))
-            self.temp.append(self.read_temp())
-            if count % 5 == 0:
-                self.slowed = self.read_slowed()
-            count += 1
-
-    def status(self):
-        with open("/proc/meminfo") as f:
-            mem = {k: int(v.split()[0]) * 1024 for k, v in (line.split(":") for line in f)}
-        with open("/proc/uptime") as f:
-            uptime = int(float(f.read().split()[0]))
-        disk = shutil.disk_usage("/")
-        return {"cores": self.cores, "cpu": list(self.cpu), "temp": list(self.temp), "slowed": self.slowed,
-                "memory": [mem["MemTotal"] - mem["MemAvailable"], mem["MemTotal"]],
-                "disk": [disk.used, disk.total], "uptime": uptime, "host": socket.gethostname()}
-
-
 class Station:
     def __init__(self):
-        self.settings = dict(DEFAULTS)
-        if os.path.exists(SETTINGS):
-            with open(SETTINGS) as f:
-                loaded = json.load(f)
-            if loaded.get("text"):
-                loaded.setdefault("show", "message")
-            self.settings.update(loaded)
-        fit_region(self.settings)
+        self.settings = Settings(SETTINGS)
         self.lock = threading.Lock()
         self.changed = threading.Event()
         self.text_changed = threading.Event()
         self.quit = threading.Event()
-        self.state, self.since, self.problem, self.showing = "starting", time.time(), "", ""
-        self.song = None
+        self.state, self.since, self.problem = "off", time.time(), ""
+        self.events = collections.deque(maxlen=100)
+        self.tx = None
+        self.source, self.source_problem, self.quiet = "main", "", False
+        self.main_failed_at = 0
+        self.clock_ok = False
+        self.song, self.showing = None, ""
         self.monitor = Monitor()
+
+    def note(self, text):
+        print(text, flush=True)
+        self.events.appendleft({"time": time.time(), "text": text})
 
     def set_state(self, state, problem=""):
         if (state, problem) != (self.state, self.problem):
-            log(f"{state}{': ' + problem if problem else ''}")
+            self.note({"off": "Went off air", "starting": "Going on air", "on air": "On air",
+                       "retrying": f"Off air: {problem}"}[state])
             self.since = time.time()
         self.state, self.problem = state, problem
 
-    def update(self, changes):
-        clean = {}
-        for key, value in changes.items():
-            if key not in EDITABLE:
-                raise ValueError(f"{key} can't be changed here")
-            try:
-                clean[key] = EDITABLE[key](value)
-            except ValueError as e:
-                raise ValueError(f"{key} {e}") from None
+    def now(self):
         with self.lock:
-            before = dict(self.settings)
-            after = {**before, **clean}
-            try:
-                programme_code(after["region"], after["code"])
-            except ValueError as e:
-                raise ValueError(f"station code {e}") from None
-            fit_region(after)
-            self.settings.update(after)
-            with open(SETTINGS + ".new", "w") as f:
-                json.dump(self.settings, f, indent=2)
-            os.replace(SETTINGS + ".new", SETTINGS)
-            differs = {k for k in after if before.get(k) != after[k]}
-        if differs & (TEXT_SETTINGS | {"name", "scroll"}):
-            self.text_changed.set()
-        if differs - TEXT_SETTINGS:
-            self.changed.set()
+            return dict(self.settings.values)
 
-
-    def commands(self, s):
-        preemphasis = PREEMPHASIS_US[s["region"]]
-        chain = ["highpass=f=30", f"lowshelf=g={s['bass']}:f=200"]
-        tx = ["sudo", "-n", os.path.join(ROOT, "tx", "rp1tx"), "-", "--freq", str(s["freq"]),
-              "--ps", s["name"] or "PIWAVE", "--rt-file", RT_FILE, "--pty", str(s["pty"]),
-              "--pi", programme_code(s["region"], s["code"])]
-        if s["compressor"]:
-            chain += ["acompressor=threshold=-22dB:ratio=3:attack=15:release=250:knee=6:makeup=7dB",
-                      f"aemphasis=mode=production:type={preemphasis}kf",
-                      "alimiter=limit=0.95:attack=4:release=60:level=0"]
-            tx += ["--preemph", "0", "--gain", str(s["volume"])]
-        else:
-            tx += ["--preemph", str(preemphasis), "--gain", str(s["volume"] - 6)]
-        if s["stereo"]:
-            tx.append("--stereo")
-        if self.uses_dma(s):
-            tx.append("--dma")
-        if s["scroll"] != "off":
-            tx += ["--ps-scroll", s["scroll"]]
-        if s["clock"] and self.clock_is_set():
-            tx.append("--ct")
-        ffmpeg = ["ffmpeg", "-v", "error", "-nostdin", "-rw_timeout", "15000000", "-i", s["stream"],
-                  "-vn", "-af", ",".join(chain), "-ac", "2", "-f", "wav", "-"]
-        return ffmpeg, tx
+    def update(self, changes):
+        with self.lock:
+            changed = self.settings.update(changes)
+        if "stream" in changed:
+            self.source, self.main_failed_at = "main", 0
+        for key in MOMENTARY:
+            if key in changed:
+                value = self.settings.values[key]
+                label = {"mute": "Mute", "tone": "Test tone", "announcement": "Traffic announcement"}[key]
+                self.note(f"{label} {'off' if value in (False, 'off') else 'on'}")
+        self.changed.set()
+        self.text_changed.set()
 
     @staticmethod
     def uses_dma(s):
         return os.path.exists("/dev/rp1fm") and abs(s["freq"] - 100) > 0.09
 
-    def clock_is_set(self):
-        for _ in range(10):
-            if run("timedatectl", "show", "-p", "NTPSynchronized", "--value").stdout.strip() == "yes":
-                return True
-            if self.quit.wait(1):
-                break
-        log("the Pi's clock isn't synchronised yet, so RDS clock is off this time")
-        return False
+    def control(self, s):
+        level = min(s["rds_level"], s["deviation"] / 10)
+        lines = {
+            "dev": s["deviation"], "pilot": s["pilot"], "rds-dev": level,
+            "live-gain": s["volume"], "mute": int(s["mute"]),
+            "ps": s["name"] or "PIWAVE", "ps-scroll": s["scroll"], "pty": s["pty"], "ptyn": s["type_name"],
+            "pi": programme_code(s["region"], s["code"]), "ecc": s["country"] or "0",
+            "af": s["frequencies"].replace(" ", ""), "tp": int(s["traffic"] or s["announcement"]),
+            "ta": int(s["announcement"]), "speech": int(s["speech"]), "ct": int(s["clock"] and self.clock_ok),
+        }
+        return [f"{name} {value}" for name, value in lines.items()]
 
-    def carrier_off(self):
-        run("sudo", "-n", "python3", os.path.join(ROOT, "tools", "txstop.py"))
-        run("sudo", "-n", "pinctrl", "set", "4", "no")
-
-    def play(self, s):
+    def start(self, s):
         if run("pgrep", "-u", "root", "-x", "rp1tx").stdout:
-            return "another rp1tx is already transmitting"
-        ffmpeg_cmd, tx_cmd = self.commands(s)
+            raise RuntimeError("another rp1tx is already transmitting")
         r = run("sudo", "-n", "pinctrl", "set", "4", "a0")
         if r.returncode:
-            return f"can't set up GPIO 4: {r.stderr.strip()}"
-        source = subprocess.Popen(ffmpeg_cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
-        tx = subprocess.Popen(tx_cmd, stdin=source.stdout)
-        source.stdout.close()
-        started = time.time()
-        problem = ""
-        try:
-            while not (self.changed.is_set() or self.quit.is_set()):
-                if tx.poll() is not None:
-                    problem = "the stream ended" if tx.returncode == 0 else "the transmitter stopped"
-                    break
-                if time.time() - started > 4:
-                    self.set_state("on air")
-                self.changed.wait(0.5)
-        finally:
+            raise RuntimeError(f"can't set up GPIO 4: {r.stderr.strip()}")
+        cmd = ["sudo", "-n", os.path.join(ROOT, "tx", "rp1tx"), "-", "--freq", str(s["freq"]), "--preemph", "0",
+               "--rt-file", RT_FILE, "--control", CONTROL_FILE, "--meters", METERS_FILE]
+        if s["stereo"]:
+            cmd.append("--stereo")
+        if self.uses_dma(s):
+            cmd.append("--dma")
+        tx = subprocess.Popen(cmd, stdin=subprocess.PIPE, bufsize=0)
+        tx.stdin.write(audio.WAV_HEADER)
+        self.source, self.source_problem = "main", ""
+        self.tx = tx
+
+    def stop(self):
+        tx, self.tx = self.tx, None
+        if tx:
             if tx.poll() is None:
                 run("sudo", "-n", "pkill", "-TERM", "-u", "root", "-x", "rp1tx")
             try:
                 tx.wait(5)
             except subprocess.TimeoutExpired:
                 run("sudo", "-n", "pkill", "-KILL", "-u", "root", "-x", "rp1tx")
-            source.kill()
-            source.wait()
-            self.carrier_off()
-        return problem
+            run("sudo", "-n", "python3", os.path.join(ROOT, "tools", "txstop.py"))
+            run("sudo", "-n", "pinctrl", "set", "4", "no")
 
     def transmit_loop(self):
-        delay = 2
+        key, sent, delay, started = None, None, 2, 0
         while not self.quit.is_set():
             self.changed.clear()
-            with self.lock:
-                s = dict(self.settings)
-            if not s["on_air"]:
+            s = self.now()
+            wanted = (s["freq"], s["stereo"], self.uses_dma(s)) if s["on_air"] else None
+            died = self.tx and self.tx.poll() is not None
+            if self.tx and (died or wanted != key):
+                self.stop()
+            if not wanted:
                 self.set_state("off")
                 self.changed.wait()
                 continue
-            if self.state != "retrying":
-                self.set_state("starting")
-            began = time.time()
-            try:
-                problem = self.play(s)
-            except Exception as e:
-                problem = str(e)
-            if problem:
-                delay = 2 if time.time() - began > 60 else min(delay * 2, 30)
-                self.set_state("retrying", problem)
+            lines = self.control(s)
+            if lines != sent:
+                write_text(CONTROL_FILE, lines)
+                sent = lines
+            if died:
+                delay = 2 if time.time() - started > 60 else min(delay * 2, 30)
+                self.set_state("retrying", "the transmitter stopped")
                 self.changed.wait(delay)
+                continue
+            if not self.tx:
+                if self.state != "retrying":
+                    self.set_state("starting")
+                try:
+                    self.start(s)
+                    key, started = wanted, time.time()
+                except (OSError, RuntimeError) as e:
+                    self.set_state("retrying", str(e))
+                    self.changed.wait(5)
+                    continue
+            elif self.state != "on air" and self.meters():
+                self.set_state("on air")
+            self.changed.wait(0.5)
+        self.stop()
+
+    def source_lost(self, s, reason):
+        if self.source == "main":
+            self.main_failed_at = time.time()
+            if s["backup"]:
+                self.note(f"Main stream: {reason}. Switched to the backup")
+                self.source = "backup"
+                return
+        elif s["backup"]:
+            self.note(f"Backup stream: {reason}. Trying the main stream")
+            self.source = "main"
+        if not self.source_problem:
+            self.note(f"No sound: {reason}")
+        self.source_problem = reason
+
+    def feed_loop(self):
+        source, key, heard, fed, delay, rest = None, None, 0, None, 1, b""
+
+        def close():
+            if source:
+                source.kill()
+                source.wait()
+
+        while not self.quit.is_set():
+            tx, s = self.tx, self.now()
+            if not tx or tx.poll() is not None:
+                close()
+                source = key = None
+                self.quit.wait(0.1)
+                continue
+            if tx is not fed:
+                fed, begun, primed = tx, time.time(), False
+            if self.source == "backup" and not s["backup"]:
+                self.source = "main"
+            wanted = audio.command(s, s["backup"] if self.source == "backup" else s["stream"])
+            if wanted != key:
+                close()
+                source = subprocess.Popen(wanted, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
+                key, heard, rest = wanted, time.time(), b""
+            ready = select.select([source.stdout], [], [], 0.25)[0]
+            data = source.stdout.read(19200) if ready else None
+            if data:
+                heard, delay = time.time(), 1
+                if self.source_problem:
+                    self.source_problem = ""
+                    self.note("Sound is back")
+                data = rest + data
+                whole = len(data) // audio.FRAME * audio.FRAME
+                rest = data[whole:]
+                primed = True
+            elif not primed and time.time() - begun > 4:
+                data, whole, primed = bytes(audio.RATE * audio.FRAME * 9 // 4), None, True
+            elif data == b"" or time.time() - heard > STALL_S:
+                self.source_lost(s, "the stream ended or couldn't be opened" if data == b"" else "nothing is arriving")
+                close()
+                source = key = None
+                self.quit.wait(delay)
+                delay = min(delay * 2, 15)
+                continue
+            if data:
+                view = memoryview(data)[:whole]
+                try:
+                    while view and self.tx is tx:
+                        view = view[tx.stdin.write(view):]
+                except (BrokenPipeError, ValueError):
+                    pass
+        close()
+
+    def watch_loop(self):
+        quiet_since = checked = None
+        while not self.quit.wait(1):
+            s, meters = self.now(), self.meters()
+            if checked is None or time.time() - checked > 30:
+                checked = time.time()
+                self.clock_ok = run("timedatectl", "show", "-p", "NTPSynchronized", "--value").stdout.strip() == "yes"
+            listening = meters and s["silence"] and s["tone"] == "off" and not self.source_problem
+            if not listening or max(meters["left"], meters["right"]) > QUIET_DB:
+                quiet_since = None
+                if self.quiet:
+                    self.quiet = False
+                    self.note("Silence ended")
+            else:
+                quiet_since = quiet_since or time.time()
+                if time.time() - quiet_since > s["silence"]:
+                    if self.source == "main" and s["backup"]:
+                        self.main_failed_at, quiet_since = time.time(), None
+                        self.source = "backup"
+                        self.note(f"Main stream silent for {s['silence']} seconds. Switched to the backup")
+                    elif not self.quiet:
+                        self.quiet = True
+                        self.note(f"Silent for {s['silence']} seconds")
+            if self.source == "backup" and self.tx and time.time() - self.main_failed_at > CHECK_MAIN_S:
+                self.main_failed_at = time.time()
+                if s["stream"] and audio.is_playing(s["stream"]) and self.source == "backup":
+                    self.source = "main"
+                    self.note("Main stream is back")
+
+    def meters(self):
+        try:
+            if not self.tx or time.time() - os.stat(METERS_FILE).st_mtime > 1:
+                return None
+            with open(METERS_FILE) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
 
     def find_song(self, s):
         if s["artist"] or s["title"]:
@@ -315,7 +264,10 @@ class Station:
             self.song = None
             return None
         data = load(s["nowplaying"])
-        self.song = self.describe_song(data)
+        song = data["now_playing"]["song"]
+        art = song.get("art") or ""
+        self.song = {"title": song.get("title") or song.get("text") or "", "artist": song.get("artist") or "",
+                     "art": art if art.startswith("https://") else ""}
         return describe(data)
 
     def radio_text(self, s, song):
@@ -328,117 +280,71 @@ class Station:
         return song_text(template, artist, title), artist, title
 
     def text_loop(self):
-        last = None
+        last, failed = None, False
         while not self.quit.is_set():
             self.text_changed.clear()
-            with self.lock:
-                s = dict(self.settings)
+            s = self.now()
             try:
-                song = self.find_song(s)
+                song, failed = self.find_song(s), False
             except Exception as e:
-                log(f"now playing: {e}")
-                song = None
+                if not failed:
+                    self.note(f"Can't get the song info: {e}")
+                song, failed = None, True
             if song or s["show"] == "message" or not s["nowplaying"] or last is None:
                 lines = self.radio_text(s, song)
                 if lines != last:
                     write_text(RT_FILE, lines)
-                    log(f"text: {lines[0]}")
                     last, self.showing = lines, lines[0]
             self.text_changed.wait(POLL_S)
 
-    @staticmethod
-    def describe_song(data):
-        song = data["now_playing"]["song"]
-        art = song.get("art") or ""
-        return {"title": song.get("title") or song.get("text") or "", "artist": song.get("artist") or "",
-                "art": art if art.startswith("https://") else ""}
+    def alarms(self, s):
+        found = []
+        if self.state == "retrying":
+            found.append(f"Off air: {self.problem}. Trying again.")
+        if self.tx:
+            if self.source_problem:
+                found.append(f"No sound: {self.source_problem}. Trying again.")
+            elif self.source == "backup":
+                found.append("The main stream has a problem, so the backup is playing.")
+            if self.quiet:
+                found.append("The stream is silent.")
+            if s["mute"]:
+                found.append("The sound is muted.")
+            if s["tone"] != "off":
+                found.append("The test tone is playing.")
+            if s["announcement"]:
+                found.append("A traffic announcement is flagged, so car radios may switch to this station.")
+        if self.monitor.slowed:
+            found.append("The Pi is slowing itself down. Check its cooling and power supply.")
+        return found
 
     def status(self):
-        return {"state": self.state, "problem": self.problem, "seconds": int(time.time() - self.since),
-                "showing": self.showing, "song": self.song, "system": self.monitor.status(), "dma": self.uses_dma(self.settings),
-                "settings": {k: self.settings[k] for k in EDITABLE}}
-
-
-class Page(BaseHTTPRequestHandler):
-    station = None
-
-    def allowed_host(self):
-        host = re.sub(r":\d+$", "", self.headers.get("Host", "")).strip("[]").lower()
-        name = socket.gethostname().lower()
-        if host in ("localhost", name, name + ".local"):
-            return True
-        try:
-            ipaddress.ip_address(host)
-            return True
-        except ValueError:
-            return False
-
-    def answer(self, code, body, kind="application/json"):
-        data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Frame-Options", "DENY")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def do_GET(self):
-        if not self.allowed_host():
-            self.answer(403, {"error": "unknown host name"})
-        elif self.path == "/":
-            with open(os.path.join(HERE, "page.html"), "rb") as f:
-                self.answer(200, f.read(), "text/html; charset=utf-8")
-        elif self.path == "/hanken-grotesk.woff2":
-            with open(os.path.join(HERE, "hanken-grotesk.woff2"), "rb") as f:
-                self.answer(200, f.read(), "font/woff2")
-        elif self.path == "/status":
-            self.answer(200, self.station.status())
-        else:
-            self.answer(404, {"error": "not found"})
-
-    def do_POST(self):
-        size = int(self.headers.get("Content-Length") or 0)
-        if not self.allowed_host() or self.headers.get("Content-Type") != "application/json":
-            self.answer(403, {"error": "not allowed"})
-        elif self.path != "/settings" or not 0 < size <= 4096:
-            self.answer(400, {"error": "bad request"})
-        else:
-            try:
-                changes = json.loads(self.rfile.read(size))
-                if not isinstance(changes, dict):
-                    raise ValueError("expected settings")
-                self.station.update(changes)
-                self.answer(200, self.station.status())
-            except ValueError as e:
-                self.answer(400, {"error": str(e)})
-
-    def log_message(self, *args):
-        pass
+        s = self.now()
+        return {"state": self.state, "seconds": int(time.time() - self.since), "alarms": self.alarms(s),
+                "source": self.source, "showing": self.showing, "song": self.song, "dma": self.uses_dma(s),
+                "system": self.monitor.status(), "password": bool(self.settings.password), "settings": s}
 
 
 def main():
     station = Station()
-    Page.station = station
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Page)
-    server.daemon_threads = True
-
-    def stop(*_):
-        station.quit.set()
-        station.changed.set()
-        station.text_changed.set()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=station.text_loop, daemon=True).start()
-    threading.Thread(target=station.monitor.loop, daemon=True).start()
-    log(f"control page on port {PORT}")
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    for loop in (station.text_loop, station.watch_loop, station.monitor.loop):
+        threading.Thread(target=loop, daemon=True).start()
+    serve(station, PORT)
+    print(f"control page on port {PORT}", flush=True)
     for _ in range(20):
-        if station.showing or station.quit.wait(0.25):
+        if station.showing or stop.wait(0.25):
             break
-    station.transmit_loop()
-    station.set_state("off")
+    workers = [threading.Thread(target=loop) for loop in (station.transmit_loop, station.feed_loop)]
+    for w in workers:
+        w.start()
+    stop.wait()
+    station.quit.set()
+    station.changed.set()
+    for w in workers:
+        w.join()
 
 
 if __name__ == "__main__":
