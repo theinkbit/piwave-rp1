@@ -15,7 +15,10 @@ DEFAULTS = {
     "on_air": True, "freq": 102.8, "stereo": True,
     "bass": 0.0, "volume": 0.0, "compressor": True,
     "name": "PIWAVE", "text": "", "scroll": "smooth", "pty": 10, "clock": True,
+    "region": "world", "code": "",
 }
+PREEMPHASIS_US = {"world": 50, "america": 75}
+DEFAULT_CODE = "1234"
 
 
 def number(low, high, digits=1):
@@ -40,6 +43,26 @@ def text(limit):
     return check
 
 
+def programme_code(region, code):
+    code = code or DEFAULT_CODE
+    if region == "america" and re.fullmatch("[KW][A-Z]{3}", code):
+        a, b, c = (ord(letter) - ord("A") for letter in code[1:])
+        code = f"{(4096 if code[0] == 'K' else 21672) + a * 676 + b * 26 + c:04X}"
+        if code[1] == "0":
+            code = f"A{code[0]}{code[2:]}"
+        if code[2:] == "00":
+            code = f"AF{code[:2]}"
+    if not re.fullmatch("[1-9A-F][0-9A-F]{3}", code):
+        raise ValueError("must be a call sign like KABC, or 4 characters from 0-9 and A-F" if region == "america"
+                         else "must be 4 characters from 0-9 and A-F, not starting with 0")
+    return code
+
+
+def fit_region(s):
+    if s["region"] == "america":
+        s["freq"] = round(min(107.9, max(87.9, 87.9 + 0.2 * round((s["freq"] - 87.9) / 0.2))), 1)
+
+
 def one_of(*options):
     def check(v):
         if v not in options:
@@ -53,6 +76,7 @@ EDITABLE = {
     "bass": number(-20, 6), "volume": number(-20, 0), "compressor": flag,
     "name": text(8), "text": text(MAX_CHARS), "scroll": one_of("off", "words", "smooth"),
     "pty": number(0, 31, 0), "clock": flag,
+    "region": one_of(*PREEMPHASIS_US), "code": lambda v: text(4)(v).upper(),
 }
 
 
@@ -130,6 +154,7 @@ class Station:
         if os.path.exists(SETTINGS):
             with open(SETTINGS) as f:
                 self.settings.update(json.load(f))
+        fit_region(self.settings)
         self.lock = threading.Lock()
         self.changed = threading.Event()
         self.text_changed = threading.Event()
@@ -155,11 +180,17 @@ class Station:
                 raise ValueError(f"{key} {e}") from None
         with self.lock:
             before = dict(self.settings)
-            self.settings.update(clean)
+            after = {**before, **clean}
+            try:
+                programme_code(after["region"], after["code"])
+            except ValueError as e:
+                raise ValueError(f"station code {e}") from None
+            fit_region(after)
+            self.settings.update(after)
             with open(SETTINGS + ".new", "w") as f:
                 json.dump(self.settings, f, indent=2)
             os.replace(SETTINGS + ".new", SETTINGS)
-            differs = {k for k in clean if before.get(k) != clean[k]}
+            differs = {k for k in after if before.get(k) != after[k]}
         if "text" in differs:
             self.text_changed.set()
         if differs - {"text"}:
@@ -167,16 +198,18 @@ class Station:
 
 
     def commands(self, s):
+        preemphasis = PREEMPHASIS_US[s["region"]]
         chain = ["highpass=f=30", f"lowshelf=g={s['bass']}:f=200"]
         tx = ["sudo", "-n", os.path.join(ROOT, "tx", "rp1tx"), "-", "--freq", str(s["freq"]),
-              "--ps", s["name"] or "PIWAVE", "--rt-file", RT_FILE, "--pty", str(s["pty"])]
+              "--ps", s["name"] or "PIWAVE", "--rt-file", RT_FILE, "--pty", str(s["pty"]),
+              "--pi", programme_code(s["region"], s["code"])]
         if s["compressor"]:
             chain += ["acompressor=threshold=-22dB:ratio=3:attack=15:release=250:knee=6:makeup=7dB",
-                      "aemphasis=mode=production:type=50kf",
+                      f"aemphasis=mode=production:type={preemphasis}kf",
                       "alimiter=limit=0.95:attack=4:release=60:level=0"]
             tx += ["--preemph", "0", "--gain", str(s["volume"])]
         else:
-            tx += ["--gain", str(s["volume"] - 6)]
+            tx += ["--preemph", str(preemphasis), "--gain", str(s["volume"] - 6)]
         if s["stereo"]:
             tx.append("--stereo")
         if self.uses_dma(s):
@@ -191,7 +224,7 @@ class Station:
 
     @staticmethod
     def uses_dma(s):
-        return os.path.exists("/dev/rp1fm") and abs(s["freq"] - 100) >= 0.1
+        return os.path.exists("/dev/rp1fm") and abs(s["freq"] - 100) > 0.09
 
     def clock_is_set(self):
         for _ in range(10):

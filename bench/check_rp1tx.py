@@ -351,8 +351,19 @@ def check_exact():
         return check_bit_exact(tmp)
 
 
+def check_region():
+    sys.path.insert(0, os.path.join(ROOT, "station"))
+    from station import programme_code
+    wanted = {"KGTB": "21C7", "WKTI": "7106", "KZZZ": "54A7", "KAAB": "A101", "KAAA": "AFA1"}
+    got = {call: programme_code("america", call) for call in wanted}
+    ok = got == wanted
+    print(f"{'ok  ' if ok else 'FAIL'} North American call signs: {got}")
+    return ok
+
+
 CHECKS = {"exact": check_exact, "preemph": check_preemphasis, "stereo": check_stereo,
-          "rds": check_rds, "extras": check_extras, "scroll": check_scroll, "live": check_live}
+          "rds": check_rds, "extras": check_extras, "scroll": check_scroll, "live": check_live,
+          "region": check_region}
 
 
 def main():

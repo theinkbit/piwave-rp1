@@ -46,6 +46,27 @@ There is no password, so anyone on your network can use it. Don't expose it to
 the internet. The stream and now playing addresses can only be changed in
 `settings.json`.
 
+## Region
+
+RDS and FM sound are not the same everywhere. **Region** on the control page sets
+these together:
+
+| | Most countries | North America |
+|---|---|---|
+| Standard | RDS | RBDS |
+| Programme types | European list | North American list |
+| Pre-emphasis | 50 microseconds | 75 microseconds |
+| Frequencies | 87.5 to 108, every 0.1 MHz | 87.9 to 107.9, every 0.2 MHz |
+| Station code | 4 characters, such as `C201` | Call sign, such as `KABC`, or 4 characters |
+
+South Korea is the main exception: it uses 75 microseconds, so high notes will
+sound slightly dull there.
+
+The station code (PI) is how radios tell stations apart, so pick one that no
+station near you uses. In most countries the first character stands for the
+country. In North America it is worked out from the call sign, using the method
+in the NRSC-4-B standard.
+
 ## Sound
 
 The audio goes through ffmpeg before the transmitter: a bass control, then a

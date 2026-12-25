@@ -46,6 +46,12 @@ for testing, without hardware or root:
   --dump-time SECS  start the RDS clock at this Unix time
 ```
 
+## Outside Europe
+
+The defaults suit Europe. In North America use `--preemph 75`, and pick `--pty`
+from the RBDS list, where the numbers mean different things: 10 is Country, not
+Pop.
+
 ## Song titles on the radio
 
 `--rt-file` is read again whenever it changes, so another program can update the
