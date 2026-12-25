@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-from nowplaying import MAX_CHARS, POLL_S, describe, load, plain, write_text
+from nowplaying import MAX_CHARS, POLL_S, SONG_FORMAT, describe, load, plain, song_text, write_text
 
 SETTINGS = os.path.join(HERE, "settings.json")
 RT_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "piwave-rt.txt")
@@ -16,7 +16,9 @@ DEFAULTS = {
     "bass": 0.0, "volume": 0.0, "compressor": True,
     "name": "PIWAVE", "text": "", "scroll": "smooth", "pty": 10, "clock": True,
     "region": "world", "code": "",
+    "show": "song", "format": "", "artist": "", "title": "",
 }
+TEXT_SETTINGS = {"show", "text", "format", "artist", "title"}
 PREEMPHASIS_US = {"world": 50, "america": 75}
 DEFAULT_CODE = "1234"
 
@@ -41,6 +43,13 @@ def text(limit):
             raise ValueError("must be text")
         return plain(v)[:limit].strip()
     return check
+
+
+def song_format(v):
+    v = text(MAX_CHARS)(v)
+    if v and "{artist}" not in v and "{title}" not in v:
+        raise ValueError("must include {artist} or {title}")
+    return v
 
 
 def programme_code(region, code):
@@ -77,6 +86,8 @@ EDITABLE = {
     "name": text(8), "text": text(MAX_CHARS), "scroll": one_of("off", "words", "smooth"),
     "pty": number(0, 31, 0), "clock": flag,
     "region": one_of(*PREEMPHASIS_US), "code": lambda v: text(4)(v).upper(),
+    "show": one_of("song", "message", "both"), "format": song_format,
+    "artist": text(MAX_CHARS), "title": text(MAX_CHARS),
 }
 
 
@@ -153,7 +164,10 @@ class Station:
         self.settings = dict(DEFAULTS)
         if os.path.exists(SETTINGS):
             with open(SETTINGS) as f:
-                self.settings.update(json.load(f))
+                loaded = json.load(f)
+            if loaded.get("text"):
+                loaded.setdefault("show", "message")
+            self.settings.update(loaded)
         fit_region(self.settings)
         self.lock = threading.Lock()
         self.changed = threading.Event()
@@ -191,9 +205,9 @@ class Station:
                 json.dump(self.settings, f, indent=2)
             os.replace(SETTINGS + ".new", SETTINGS)
             differs = {k for k in after if before.get(k) != after[k]}
-        if "text" in differs:
+        if differs & (TEXT_SETTINGS | {"name", "scroll"}):
             self.text_changed.set()
-        if differs - {"text"}:
+        if differs - TEXT_SETTINGS:
             self.changed.set()
 
 
@@ -293,24 +307,43 @@ class Station:
                 self.set_state("retrying", problem)
                 self.changed.wait(delay)
 
+    def find_song(self, s):
+        if s["artist"] or s["title"]:
+            self.song = {"artist": s["artist"], "title": s["title"], "art": ""}
+            return s["artist"], s["title"], ""
+        if not s["nowplaying"]:
+            self.song = None
+            return None
+        data = load(s["nowplaying"])
+        self.song = self.describe_song(data)
+        return describe(data)
+
+    def radio_text(self, s, song):
+        turn = 20 if s["scroll"] == "off" else 60
+        message = s["show"] == "message" or s["show"] == "both" and s["text"] and time.time() // turn % 2
+        if message or not song:
+            return s["text"] or s["name"], "", ""
+        artist, title, dj = song
+        template = s["format"] or (f"{dj} live: {{artist}} - {{title}}" if dj else SONG_FORMAT)
+        return song_text(template, artist, title), artist, title
+
     def text_loop(self):
         last = None
         while not self.quit.is_set():
             self.text_changed.clear()
-            s = self.settings
+            with self.lock:
+                s = dict(self.settings)
             try:
-                lines = (s["text"] or s["name"], "", "")
-                if s["nowplaying"]:
-                    data = load(s["nowplaying"])
-                    self.song = self.describe_song(data)
-                    if not s["text"]:
-                        lines = describe(data)
+                song = self.find_song(s)
+            except Exception as e:
+                log(f"now playing: {e}")
+                song = None
+            if song or s["show"] == "message" or not s["nowplaying"] or last is None:
+                lines = self.radio_text(s, song)
                 if lines != last:
                     write_text(RT_FILE, lines)
                     log(f"text: {lines[0]}")
                     last, self.showing = lines, lines[0]
-            except Exception as e:
-                log(f"now playing: {e}")
             self.text_changed.wait(POLL_S)
 
     @staticmethod

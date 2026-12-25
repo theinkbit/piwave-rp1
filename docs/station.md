@@ -46,6 +46,21 @@ There is no password, so anyone on your network can use it. Don't expose it to
 the internet. The stream and now playing addresses can only be changed in
 `settings.json`.
 
+## Radio text
+
+These change on air without interrupting the sound:
+
+- **Show**: the current song, your own message, or both in turn. They swap every
+  60 seconds, or every 20 with scrolling off.
+- **Song format**: how the song line is worded. Use `{artist}` and `{title}`, for
+  example `{title} by {artist}`. If it comes to more than 64 characters, only
+  the artist and title are sent.
+- **Artist** and **Title**: fill these in to replace what the stream says. They
+  stay until you clear them.
+
+Radios with RadioText+ get the artist and title as separate tags, so they can
+show them in their own places.
+
 ## Region
 
 RDS and FM sound are not the same everywhere. **Region** on the control page sets
