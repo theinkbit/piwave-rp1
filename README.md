@@ -2,8 +2,8 @@
 
 > **Status: proof of concept.** Register-level FM carrier generation, real-time
 > audio modulation, RDS, and software MASH dithering are implemented and verified
-> locally on RP1. On-air RDS testing is still pending, and a clean
-> production-quality backend (C, DMA-timed) is in progress.
+> locally on RP1. A C transmitter (`tx/rp1tx`) adds stereo and has shown RDS on a
+> real receiver. DMA-timed register writes are not done.
 
 ## Background
 
@@ -196,9 +196,79 @@ push the clock into the documented ~200 MHz near-unity-divide edge case.
   throttle state on exit (KeyboardInterrupt included). `tools/txstop.py`
   remains the fallback if anything is ever left running.
 
+## C transmitter: `tx/rp1tx`
+
+`tx/rp1tx.c` is the same technique as `rp1mashdithertx.py` in C. Build with
+`make`, check with `make -j3 check` (no root, no hardware).
+
+```
+sudo pinctrl set 4 a0
+sudo tx/rp1tx song.wav --freq 102.2
+ffmpeg -i song.flac -ac 1 -f wav - | sudo tx/rp1tx - --freq 102.2
+sudo tx/rp1tx song.wav --no-carrier      # timing run only, clock output off
+./play.sh song.flac 102.2 --stereo       # any file ffmpeg can read
+./play.sh tone 102.2                     # 30 s test tone
+```
+
+- Per-tick work is about 0.8 us against an 11.3 us budget at 88.2 kHz.
+- Audio is streamed, so any length and no table build. A file is normalised
+  to its peak; a stream on stdin is taken as it comes (`--gain` to adjust).
+- `--stereo`: 19 kHz pilot at 10%, L-R on a 38 kHz subcarrier, audio low-passed
+  at 15 kHz. Mono stays the default.
+- `--ps NAME` and/or `--rt TEXT`: RDS station name (8 characters) and RadioText
+  (64), with `--pi HEX` and `--rds-dev KHZ`. Works in mono or stereo.
+- `--rt-file FILE`: RadioText from a file, updated on air when it changes.
+- `--ps-scroll smooth|words`: also scrolls the RadioText through the 8 character
+  station name, for radios that only show the name. Many radios ignore a
+  name until it repeats, so each step is sent several times (`--ps-hold`).
+- `--pty N` (programme type), `--ct` (clock, sent as each minute starts) and
+  RadioText+ (artist and title from lines 2 and 3 of the `--rt-file`).
+- Live streams keep about 2 s buffered and trim playback speed by up to 0.1% to
+  follow the source's clock. If the source stalls, the audio goes silent but the
+  pilot and RDS keep running.
+- Stereo and RDS run at 456 kHz. In simulation, decoded L-R noise is about
+  20 dB lower than at 228 kHz.
+- 50 us pre-emphasis by default (`--preemph 75` for the US, `0` for off).
+- Windowed-sinc resampling. The Python scripts interpolate linearly, which
+  costs about 2.6 dB at 15 kHz from 44.1 kHz input.
+- The carrier is switched off and the RT throttle restored on any exit signal.
+- With `--resample linear --preemph 0` the divider words are bit-identical to
+  the Python reference; `bench/check_rp1tx.py` verifies that via `--dump`.
+
+Remaining timing error is the kernel, not the loop: on a desktop Pi OS,
+ordinary programs still get scheduled onto the transmit core (stalls of
+0.1 to 50 ms, roughly 0.1 to 0.4% of ticks late). Booting with `isolcpus=3`
+keeps them off it. The 250 Hz timer tick remains (tens of microseconds).
+
+The Makefile sets `-ffp-contract=off` because fused multiply-add would break the
+bit-exact match with the Python reference.
+
+Please keep the pin on a cable, not an antenna.
+
+## Running a station: `station/`
+
+`station/station.py` keeps a stream on air: ffmpeg adds a bass control,
+compressor and limiter, and both halves are restarted if the stream drops. It
+serves a control page on port 8080 for frequency, sound and RDS settings, with
+the Pi's CPU, temperature, memory and storage alongside. The page has no
+password, so anyone on the same network can use it.
+
+![Control page](docs/control-page.png)
+
+```
+cp station/piwave-station.service ~/.config/systemd/user/
+systemctl --user enable --now piwave-station      # stop: disable --now
+```
+
+It expects the repo in `~/piwave-rp1` and passwordless sudo. Put the stream and
+now playing addresses in `station/settings.json`, for example
+`{"stream": "https://HOST/live.mp3", "nowplaying": "https://HOST/api/nowplaying/STATION"}`.
+Now playing reads the AzuraCast API and can be left out. To start at
+boot without logging in, run `loginctl enable-linger`.
+
 ## Known limitations
 
-- **The modulation loop is still pure Python**, timed with a hybrid
+- **The Python scripts' modulation loop is pure Python** (`tx/rp1tx` is not), timed with a hybrid
   sleep/busy-wait. It proves the mechanism works end to end but can't reliably
   hit tight microsecond-level timing for clean broadcast-quality audio. A C
   rewrite (ideally with DMA-timed writes, matching the original PiFmRds
@@ -228,8 +298,8 @@ regulations before transmitting anything beyond a short, contained test.
 - [x] Transmit audio
 - [x] Create test file for RDS (PS/RT/PI), matching original PiFmRds feature set
 - [x] Create test file for software MASH dithering of the divider word
-- [ ] On-air RDS validation (PS/RT on a real receiver)
-- [ ] C rewrite for clean, low-jitter modulation timing
+- [x] On-air RDS validation (PS/RT on a real receiver)
+- [x] C rewrite for clean, low-jitter modulation timing
 - [ ] Wire into piwave as a new backend
 
 ## Credits

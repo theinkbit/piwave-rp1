@@ -1,0 +1,15 @@
+CC      ?= cc
+CFLAGS  ?= -O2 -Wall -Wextra -ffp-contract=off
+
+tx/rp1tx: tx/rp1tx.c
+	$(CC) $(CFLAGS) -o $@ $< -lm -pthread
+
+CHECKS = exact preemph stereo rds extras scroll live
+check: $(CHECKS:%=check-%)
+$(CHECKS:%=check-%): check-%: tx/rp1tx
+	@python3 bench/check_rp1tx.py $*
+
+clean:
+	rm -f tx/rp1tx
+
+.PHONY: check clean $(CHECKS:%=check-%)

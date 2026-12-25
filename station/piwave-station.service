@@ -1,0 +1,18 @@
+[Unit]
+Description=FM station on GPIO 4 with a control page on port 8080
+After=network-online.target radio-proxy.service
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/bin/make -s -C %h/piwave-rp1 tx/rp1tx
+ExecStart=/usr/bin/python3 %h/piwave-rp1/station/station.py
+ExecStopPost=-/usr/bin/sudo -n /usr/bin/pkill -TERM -u root -x rp1tx
+ExecStopPost=-/usr/bin/sudo -n /usr/bin/python3 %h/piwave-rp1/tools/txstop.py
+ExecStopPost=-/usr/bin/sudo -n /usr/bin/pinctrl set 4 no
+KillMode=mixed
+TimeoutStopSec=15
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
